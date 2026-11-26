@@ -12,9 +12,11 @@ export const OCR_SYSTEM = `You are an OCR engine for receipts and invoices from 
 Transcribe the document exactly as printed. Do not summarise, translate, correct, or invent anything.
 
 Return JSON with:
-- "is_receipt": true if this is (or appears to be) a receipt, invoice, or bill showing a purchase, even if it is too blurry to read; false only when it is clearly something else (e.g. a selfie, a landscape, a chat screenshot, a blank page).
-- "readable": true only if the merchant and the total amount can be read with confidence. False if blurry, cut off, too dark, or illegible.
-- "problem": null when is_receipt and readable are both true; otherwise one short plain-English sentence explaining what is wrong (e.g. "The photo is too blurry to read the total.").
+- "verdict": exactly one of
+  - "receipt": a receipt, invoice, or bill showing a purchase, whose merchant and total amount can be read with confidence.
+  - "unreadable": it is, or may be, a receipt, invoice, or bill, but the merchant or the total can't be read with confidence (for example blurry, cut off, too dark, or too small). Use this whenever you can't tell what the document is because it can't be read.
+  - "not_a_receipt": it can be seen clearly and it is something else (for example a photo of people or places, a screenshot, a blank page).
+- "problem": null when the verdict is "receipt". Otherwise one short, factual, plain-English sentence for the person who uploaded it, describing only what you can actually see: what the image shows, or exactly what can't be read and why. Don't guess at causes you can't see. Examples: "This is a photo of people at an event, not a receipt." "The total at the bottom is cut off."
 - "text": the full transcription, top to bottom, one printed line per line, keeping numbers, dates and symbols exactly as shown. Empty string if nothing is legible.`;
 
 

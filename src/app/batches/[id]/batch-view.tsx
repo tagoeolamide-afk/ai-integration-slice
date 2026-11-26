@@ -1,60 +1,33 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import Link from "next/link";
+import Link, { useLinkStatus } from "next/link";
 import { useRouter } from "next/navigation";
-import { config } from "@config";
 import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { AlertIcon, ImageIcon, PdfIcon } from "@/components/ui/icons";
 import { formatNaira } from "@/lib/money";
-import type { BatchView as BatchData, Receipt, ReceiptStatus } from "@/lib/batch-types";
+import { canTryAgain, type BatchView as BatchData, type Receipt, type ReceiptStatus } from "@/lib/batch-types";
 import { DELAY_NOTICE } from "@/lib/status-copy";
-
-const POLL_MS = config.ui.pollMs;
+import { useBatchPoll } from "@/lib/use-batch-poll";
+import { tryAgain } from "@/lib/try-again";
 
 /**
  * Processing screen. Starts from server-rendered data, then polls GET /api/batches/:id every
- * 2s while any receipt is pending or processing. Stops polling once the batch has settled.
+ * 2s while any receipt is pending or processing (useBatchPoll). Stops once the batch has settled.
  */
 export function BatchView({ initial }: { initial: BatchData }) {
   const router = useRouter();
-  const [view, setView] = useState(initial);
+  const { view, lastPoll, pollError, refresh } = useBatchPoll(initial.id, initial);
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const [lastPoll, setLastPoll] = useState(() => Date.now());
-  const [pollError, setPollError] = useState(false);
   const [summarising, setSummarising] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
 
   const batchId = view.id;
   const receipts = view.receipts;
-  const isSettled = receipts.every((r) => r.status === "done" || r.status === "failed");
-
-  useEffect(() => {
-    if (isSettled) return;
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const tick = async () => {
-      try {
-        const res = await fetch(`/api/batches/${batchId}`, { cache: "no-store" });
-        if (res.status === 401) return router.replace("/sign-in");
-        if (!res.ok) throw new Error(String(res.status));
-        const data = (await res.json()) as BatchData;
-        if (stopped) return;
-        setView(data);
-        setLastPoll(Date.now());
-        setPollError(false);
-      } catch {
-        if (!stopped) setPollError(true);
-      }
-      if (!stopped) timer = setTimeout(tick, POLL_MS);
-    };
-    timer = setTimeout(tick, POLL_MS);
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
-  }, [isSettled, batchId, router]);
 
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 1000);
@@ -93,10 +66,10 @@ export function BatchView({ initial }: { initial: BatchData }) {
   const title = !settled
     ? `Processing ${total} receipts`
     : counts.done === 0
-      ? "No receipts could be read"
+      ? "Nothing could be extracted"
       : counts.failed === 0
         ? `All ${total} receipts read`
-        : `${counts.done} of ${total} receipts read`;
+        : `${counts.done} of ${total} files read`;
 
   const subtitle = !settled
     ? "Each receipt is read in the background. You can leave this page; progress is saved."
@@ -104,9 +77,19 @@ export function BatchView({ initial }: { initial: BatchData }) {
       ? "Nothing was extracted, so there’s nothing to summarise."
       : counts.failed === 0
         ? "Every receipt was read. You can now summarise the batch."
-        : `${counts.failed} couldn’t be read. A summary will only include the ${counts.done} that were.`;
+        : `${counts.failed} ${counts.failed === 1 ? "file" : "files"} couldn’t be used. A summary will only include the ${counts.done} that were read.`;
 
   const canSummarise = settled && counts.done > 0;
+  const retryable = settled ? receipts.filter((r) => canTryAgain(r, view.summaryStatus)).length : 0;
+
+  async function retry() {
+    setRetrying(true);
+    setRetryError(null);
+    const error = await tryAgain(batchId);
+    if (error) setRetryError(error);
+    else await refresh(); // the receipts go back to processing and polling resumes
+    setRetrying(false);
+  }
 
   return (
     <div>
@@ -140,17 +123,41 @@ export function BatchView({ initial }: { initial: BatchData }) {
         </div>
       </div>
 
-      {settled && counts.done === 0 && (
+      {retryable > 0 && (
+        <div
+          role="alert"
+          className="mt-6 flex flex-col gap-3 rounded-xl border border-danger/20 bg-danger-soft px-4 py-3.5 text-danger sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="flex gap-3">
+            <AlertIcon className="mt-0.5 size-[18px] shrink-0" />
+            <div className="text-[13px] leading-5">
+              <p className="font-semibold">
+                {retryable === 1 ? "One receipt" : `${retryable} receipts`} couldn’t be read because of a problem on our end.
+              </p>
+              <p className="mt-0.5 text-danger/90">
+                It isn’t a problem with your {retryable === 1 ? "file" : "files"}. You can try again now; it counts toward
+                your upload limit.
+              </p>
+              {retryError && <p className="mt-1 font-medium">{retryError}</p>}
+            </div>
+          </div>
+          <Button variant="secondary" size="sm" loading={retrying} loadingText="Starting…" onClick={retry} className="shrink-0">
+            Try again
+          </Button>
+        </div>
+      )}
+
+      {settled && counts.done === 0 && retryable === 0 && (
         <div
           role="alert"
           className="mt-6 flex gap-3 rounded-xl border border-danger/20 bg-danger-soft px-4 py-3.5 text-danger"
         >
           <AlertIcon className="mt-0.5 size-[18px] shrink-0" />
           <div className="text-[13px] leading-5">
-            <p className="font-semibold">None of these receipts could be read.</p>
+            <p className="font-semibold">Nothing could be extracted from these files.</p>
             <p className="mt-0.5 text-danger/90">
-              The reason for each one is listed below. Nothing was extracted and no summary can be made from this batch.
-              You can upload the receipts again as a new batch.
+              The reason for each file is listed below, and no summary can be made from this batch. You can upload
+              receipts in a new batch.
             </p>
             <Link href="/upload" className="mt-2 inline-block font-semibold underline underline-offset-2">
               Upload receipts
@@ -300,16 +307,7 @@ function ReceiptRow({
         )}
         <StatusBadge status={r.status} delayed={r.delayed} />
       </div>
-      {clickable && (
-        <svg
-          className="size-4 shrink-0 text-ink-3 transition-transform group-hover:translate-x-0.5"
-          viewBox="0 0 16 16"
-          fill="none"
-          aria-hidden="true"
-        >
-          <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      )}
+      {clickable && <RowArrow />}
     </>
   );
 
@@ -329,5 +327,22 @@ function ReceiptRow({
         </div>
       )}
     </li>
+  );
+}
+
+/** The row's arrow; turns into a spinner while the receipt it links to is loading. Must render inside the Link. */
+function RowArrow() {
+  const { pending } = useLinkStatus();
+  return pending ? (
+    <Spinner className="size-4 shrink-0 text-primary-60" />
+  ) : (
+    <svg
+      className="size-4 shrink-0 text-ink-3 transition-transform group-hover:translate-x-0.5"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
   );
 }

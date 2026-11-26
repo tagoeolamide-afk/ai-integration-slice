@@ -12,10 +12,11 @@ import { OUR_SIDE_RECEIPT } from "@/lib/status-copy";
  * The receipts row is the job record and always reflects the truth:
  *   processing (attempt n) → done | failed(code, failure_message for the user, error_detail for us) | processing (attempt n+1)
  * Every attempt is also written to receipt_attempts with its outcome and real error (our record; never shown to users).
- * Throws only for transient failures with attempts left, which tells pg-boss to retry.
+ * Throws only for transient failures with attempts left, which tells pg-boss to retry (receipts get one
+ * attempt by default: retries.receiptAttempts). Attempts are numbered within a run; "Try again" starts a new run.
  */
 
-type ReceiptRow = { id: string; status: string; storage_key: string; mime_type: string; file_name: string };
+type ReceiptRow = { id: string; status: string; storage_key: string; mime_type: string; file_name: string; run: number };
 
 type AttemptModels = { ocr: string | null; structure: string | null };
 
@@ -27,7 +28,7 @@ const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?]
 
 export async function processReceipt(receiptId: string, attempt: number, maxAttempts: number): Promise<void> {
   const [receipt] = await query<ReceiptRow>(
-    "SELECT id, status, storage_key, mime_type, file_name FROM receipts WHERE id = $1",
+    "SELECT id, status, storage_key, mime_type, file_name, run FROM receipts WHERE id = $1",
     [receiptId],
   );
   if (!receipt || receipt.status === "done" || receipt.status === "failed") return; // deleted or already settled
@@ -57,17 +58,18 @@ export async function processReceipt(receiptId: string, attempt: number, maxAtte
     const { result: ocr, model: ocrModel, repairs: ocrRepairs } = await ocrReceipt(file, receipt.mime_type);
     models.ocr = ocrModel;
     ocrText = ocr.text || null;
-    // Unreadable wins: whether something is a receipt can't be judged reliably from an illegible image.
-    if (!ocr.readable || !ocr.text.trim())
-      throw new PermanentAiError(
-        "unreadable",
-        `Couldn’t read this receipt. ${ocr.problem ? sentence(ocr.problem) : "The image isn’t clear enough to make out the total."}`,
-        "ocr",
-      );
-    if (!ocr.is_receipt)
+    // One verdict from the model, so the label can't contradict the reason. The user sees the model's own
+    // description of what it saw, with nothing added that assumes what the image is.
+    if (ocr.verdict === "not_a_receipt")
       throw new PermanentAiError(
         "not_a_receipt",
-        `This doesn’t look like a receipt. ${ocr.problem ? sentence(ocr.problem) : "No merchant, date or total was found."}`,
+        ocr.problem ? sentence(ocr.problem) : "This doesn’t look like a receipt.",
+        "ocr",
+      );
+    if (ocr.verdict === "unreadable" || !ocr.text.trim())
+      throw new PermanentAiError(
+        "unreadable",
+        ocr.problem ? sentence(ocr.problem) : "The merchant or the total couldn’t be read.",
         "ocr",
       );
 
@@ -89,6 +91,7 @@ export async function processReceipt(receiptId: string, attempt: number, maxAtte
     );
     await logAttempt(
       receiptId,
+      receipt.run,
       attempt,
       "success",
       "structure",
@@ -113,14 +116,14 @@ export async function processReceipt(receiptId: string, attempt: number, maxAtte
         err.code === "unreadable" || err.code === "not_a_receipt"
           ? `${err.userMessage} Not retried, since the same file gives the same result.`
           : err.userMessage;
-      await logAttempt(receiptId, attempt, outcome, err.stage, note, ms, models, err.message);
+      await logAttempt(receiptId, receipt.run, attempt, outcome, err.stage, note, ms, models, err.message);
       const userMessage = err.code === "unreadable" || err.code === "not_a_receipt" ? err.userMessage : OUR_SIDE_RECEIPT;
       await markFailed(receiptId, err.code, userMessage, err.message, ocrText);
       return;
     }
 
     // Transient
-    await logAttempt(receiptId, attempt, err.outcome, err.stage, `${sentence(err.reason)}`, ms, models, err.message);
+    await logAttempt(receiptId, receipt.run, attempt, err.outcome, err.stage, `${sentence(err.reason)}`, ms, models, err.message);
     if (attempt < maxAttempts) {
       await query(
         `UPDATE receipts SET status = 'processing', attempt = $2, retry_reason = $3, started_at = NULL, updated_at = now()
@@ -133,7 +136,7 @@ export async function processReceipt(receiptId: string, attempt: number, maxAtte
       receiptId,
       "model_unavailable",
       OUR_SIDE_RECEIPT,
-      `All ${maxAttempts} attempts failed. Last error: ${err.message}`,
+      maxAttempts === 1 ? err.message : `All ${maxAttempts} attempts failed. Last error: ${err.message}`,
       ocrText,
     );
   }
@@ -165,6 +168,7 @@ async function markFailed(receiptId: string, code: string, message: string, deta
 
 async function logAttempt(
   receiptId: string,
+  run: number,
   n: number,
   outcome: string,
   stage: string,
@@ -174,8 +178,8 @@ async function logAttempt(
   errorDetail: string | null,
 ) {
   await query(
-    `INSERT INTO receipt_attempts (receipt_id, n, outcome, stage, note, duration_ms, ocr_model, structure_model, error_detail)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    [receiptId, n, outcome, stage, note, durationMs, models.ocr, models.structure, errorDetail],
+    `INSERT INTO receipt_attempts (receipt_id, run, n, outcome, stage, note, duration_ms, ocr_model, structure_model, error_detail)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+    [receiptId, run, n, outcome, stage, note, durationMs, models.ocr, models.structure, errorDetail],
   );
 }

@@ -43,7 +43,7 @@ export class RateLimited extends Error {
   }
 }
 
-function inTime(seconds: number): string {
+export function inTime(seconds: number): string {
   if (seconds < 60) return "in under a minute";
   const minutes = Math.ceil(seconds / 60);
   return `in ${minutes} minute${minutes === 1 ? "" : "s"}`;

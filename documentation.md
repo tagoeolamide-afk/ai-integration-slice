@@ -106,7 +106,7 @@ On the sign-in page ([`src/app/(auth)/sign-in/sign-in-form.tsx`](src/app/(auth)/
 4. **In one database transaction:** record the rate-limit use, insert the batch and one `receipts` row per file (status `pending`), and add one job per receipt to the queue (`enqueueInTransaction` in [`src/server/queue.ts`](src/server/queue.ts)). Either all of it is saved or none of it is.
 5. **Reply `201`** with the batch ID.
 
-The upload screen shows *N receipts uploaded*. **Process N receipts** takes the user to the batch. Processing has already started by then: the jobs were queued the moment the upload was saved.
+The upload screen shows *N receipts uploaded*, and a card for the batch appears under the upload area straight away ([`batch-card.tsx`](src/app/upload/batch-card.tsx)). Processing has already started: the jobs were queued the moment the upload was saved. A moment later the upload area clears, so the user can add another batch while this one is read (within the rate limit). The cards come from the server (`getRecentBatchViews` in [`views.ts`](src/server/views.ts)): the 3 newest batches from the last 24 hours (`ui.recentBatches`), so they're still there after a refresh, a sign-out or on another device. Older batches are under **Batches**.
 
 ### Step 4: The worker reads each receipt (in the background)
 
@@ -114,20 +114,20 @@ The upload screen shows *N receipts uploaded*. **Process N receipts** takes the 
 
 **The worker** ([`src/worker/index.ts`](src/worker/index.ts)) takes jobs from the queue, at most two receipts at a time. For each one it runs `processReceipt` in [`src/server/pipeline/extract-receipt.ts`](src/server/pipeline/extract-receipt.ts):
 1. **Mark the receipt `processing`** and read the file from storage.
-2. **Read it with Gemini.** `ocrReceipt` in [`src/server/ai/gemini.ts`](src/server/ai/gemini.ts) sends the file with the prompt from [`prompts/ocr.ts`](src/server/ai/prompts/ocr.ts), and gets back the transcription plus whether the file is a receipt and whether it's readable. If the main model is busy or slow, [`recover.ts`](src/server/ai/recover.ts) moves to the backup model within the same attempt. If the file is unreadable or isn't a receipt, the receipt fails there with that specific reason, and it isn't retried.
+2. **Read it with Gemini.** `ocrReceipt` in [`src/server/ai/gemini.ts`](src/server/ai/gemini.ts) first shrinks a copy of the image to at most 2,000 px, saved as JPEG ([`prepare-image.ts`](src/server/ai/prepare-image.ts)); the stored original is never changed. It sends that copy with the prompt from [`prompts/ocr.ts`](src/server/ai/prompts/ocr.ts), and gets back the transcription plus one verdict: `receipt`, `unreadable` or `not_a_receipt`, with the model's own one-sentence description when it isn't a readable receipt. The main model gets 30 seconds. If it's overloaded or slow, [`recover.ts`](src/server/ai/recover.ts) gives the backup model one call of up to 90 seconds, within the same attempt: at most two calls. If the file is unreadable or isn't a receipt, the receipt fails there with that specific reason, and it isn't retried.
 3. **Structure it with DeepSeek.** `structureReceipt` in [`src/server/ai/deepseek.ts`](src/server/ai/deepseek.ts) turns the text into fields, using the prompt in [`prompts/structure.ts`](src/server/ai/prompts/structure.ts).
 4. **Check the answer** against the zod schema in [`src/server/ai/schemas.ts`](src/server/ai/schemas.ts). An answer that fails gets one corrected try, with the exact problems sent back ([`prompts/repair.ts`](src/server/ai/prompts/repair.ts)).
 5. **Save the result.** The receipt becomes `done`, and the attempt is logged in `receipt_attempts`.
 
-If something on our side fails and can't be recovered within the attempt, the job queue retries the whole job later. When the attempts run out, the receipt is marked `failed`, with a plain message for the user and the real error saved for us.
+If something on our side fails and can't be recovered within the attempt, the receipt is marked `failed` straight away, with a plain message for the user and the real error saved for us. Receipts get one job attempt (`retries.receiptAttempts`): repeating the whole job during an outage only multiplied calls and made the user wait (section 6, problem 13). Instead the user gets **Try again**, which sends `POST /api/batches/[id]/retry` ([`route.ts`](src/app/api/batches/[id]/retry/route.ts)). In one transaction it resets the receipts that failed on our side to a new run (`run + 1`, so earlier attempts stay on record), counts each against the upload rate limit and queues them again. It's refused once the batch has a summary, because a new result would make that summary out of date.
 
 ### Step 5: Watching progress
 
-**The user** watches the batch screen at `/batches/[id]`. The page is [`src/app/batches/[id]/page.tsx`](src/app/batches/[id]/page.tsx); the live part is [`batch-view.tsx`](src/app/batches/[id]/batch-view.tsx).
+**The user** watches the card on the upload screen, then presses **View** once every receipt has finished. The batch screen at `/batches/[id]` shows the same progress in full for anyone who opens it earlier. The page is [`src/app/batches/[id]/page.tsx`](src/app/batches/[id]/page.tsx); the live part is [`batch-view.tsx`](src/app/batches/[id]/batch-view.tsx).
 
-**The frontend** sends `GET /api/batches/[id]` every 2 seconds ([`src/app/api/batches/[id]/route.ts`](src/app/api/batches/[id]/route.ts)), and stops once every receipt is `done` or `failed`.
+**The frontend** sends `GET /api/batches/[id]` every 2 seconds ([`src/app/api/batches/[id]/route.ts`](src/app/api/batches/[id]/route.ts)), and stops once every receipt is `done` or `failed`. The card and the batch screen share this logic ([`use-batch-poll.ts`](src/lib/use-batch-poll.ts)). Once the batch has finished, the card shows each receipt's result and the batch total from `computeTotals`, the same function the summary uses.
 
-**The server** builds the answer in `getBatchView`, in [`src/server/views.ts`](src/server/views.ts). That file decides what each screen is allowed to see. It sends each receipt's status, the extracted merchant and total once they exist, and one `delayed` flag. The flag turns on only when a receipt is on a retry *and* has been running for more than 2 minutes; that's when the screen shows "There was an issue on our end. Please hold on…". Attempt counts, model names and technical errors never leave the server.
+**The server** builds the answer in `getBatchView`, in [`src/server/views.ts`](src/server/views.ts). That file decides what each screen is allowed to see. It sends each receipt's status, the extracted merchant and total once they exist, and one `delayed` flag. The flag turns on only when a job is on a retry *and* has been running for more than 2 minutes (with one attempt per receipt, this now only happens for summaries); that's when the screen shows "There was an issue on our end. Please hold on…". Attempt counts, model names and technical errors never leave the server.
 
 ### Step 6: Opening a receipt
 
@@ -236,6 +236,7 @@ CREATE TABLE receipts (
   storage_key      text NOT NULL UNIQUE,
 
   status           receipt_status NOT NULL DEFAULT 'pending',
+  run              int  NOT NULL DEFAULT 1 CHECK (run >= 1),
   attempt          int  NOT NULL DEFAULT 0,
   max_attempts     int  NOT NULL DEFAULT 3,
   retry_reason     text,
@@ -262,7 +263,8 @@ CREATE TABLE receipts (
 - **`position`:** the order the files were uploaded in, starting at 1. `UNIQUE (batch_id, position)` gives every receipt its own slot, which is what the screens sort by.
 - **`mime_type`:** the type read from the file's own bytes at upload, never the browser's claim. The `CHECK` limits it to the five formats the models are sent.
 - **`storage_key` (`UNIQUE`):** the only link to the file, which lives in storage, not the database. Two rows pointing at one file would let deleting one receipt break another.
-- **`status`, `attempt`, `max_attempts`:** the job record. `max_attempts` is copied onto the row when work starts, so the range check holds even if the config changes later.
+- **`status`, `attempt`, `max_attempts`:** the job record. `max_attempts` is copied onto the row when work starts, so the range check holds even if the config changes later. It's 1 for receipts now (the column default of 3 dates from before that change).
+- **`run`:** 1 at upload, and 1 more each time the user presses **Try again** after a failure on our side. Attempt numbers restart in each run, so `(run, n)` identifies an attempt.
 - **The time columns (`started_at`, `first_started_at`, `finished_at`)** are nullable because each is unknown until its moment arrives. `first_started_at` is set once and survives retries; it decides when the 2-minute "issue on our end" notice appears.
 - **`ocr_text`:** nullable, because it exists only once Gemini has answered. It's kept even when a receipt fails later on, so the failure can be diagnosed.
 - **`extraction` (`jsonb`):** the structured result. It's one document rather than a dozen columns because it's the model's contract: nested line items, with a value and a confidence level for every field. It's checked in full against the zod schema before it's written, and always read and written whole. The database guarantees the two things zod can't: it exists exactly when the receipt is `done`, and it's an object.
@@ -275,6 +277,7 @@ CREATE TABLE receipts (
 CREATE TABLE receipt_attempts (
   id              bigserial PRIMARY KEY,
   receipt_id      uuid NOT NULL REFERENCES receipts(id) ON DELETE CASCADE,
+  run             int  NOT NULL DEFAULT 1 CHECK (run >= 1),
   n               int  NOT NULL CHECK (n >= 1),
   outcome         text NOT NULL CHECK (outcome IN ('success','timeout','no_response','error','unreadable','not_a_receipt','invalid_output')),
   stage           text CHECK (stage IN ('ocr','structure')),
@@ -285,7 +288,7 @@ CREATE TABLE receipt_attempts (
   structure_model text,
   created_at      timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX receipt_attempts_receipt_idx ON receipt_attempts(receipt_id, n);
+CREATE INDEX receipt_attempts_receipt_idx ON receipt_attempts(receipt_id, run, n);
 ```
 - **Its own table, not a column on `receipts`:** a receipt can have several attempts, and each needs its own outcome, error, duration and the model that answered. Rows are only ever added, never changed, so it's an honest history.
 - **`outcome`:** `NOT NULL` and a closed list, because every attempt ends one way or another, and a typo would quietly break any count of failures.
@@ -400,7 +403,7 @@ Each of these is a rule the application code already follows. The database enfor
 
 **What the database deliberately doesn't enforce, and why:**
 - **The inner shape of `extraction` and `analysis`.** That's the zod schema's job ([`schemas.ts`](src/server/ai/schemas.ts)). It's checked on every model answer before the write, and it also enforces rules SQL can't express well, such as each field having a confidence level. Postgres only checks that the document exists exactly when it should and is an object.
-- **Unique attempt numbers within a receipt** (`receipt_attempts (receipt_id, n)`). The attempt row is written after the receipt is marked `done`. If that write were ever rejected, the error handling would wrongly mark a good receipt as failed, so a duplicate log line is the lesser harm. The job queue assigns attempt numbers in order, so a duplicate would itself mean a queue bug.
+- **Unique attempt numbers within a receipt run** (`receipt_attempts (receipt_id, run, n)`). The attempt row is written after the receipt is marked `done`. If that write were ever rejected, the error handling would wrongly mark a good receipt as failed, so a duplicate log line is the lesser harm. The job queue assigns attempt numbers in order, so a duplicate would itself mean a queue bug.
 - **The order of status changes** (for example, never going from `done` back to `pending`). Enforcing it would need a trigger. Instead, the pipeline only moves a receipt forward, and exits at once if it finds one already `done` or `failed`.
 
 ## 5. The concepts
@@ -568,7 +571,7 @@ await transaction(async (client) => {
 ```
 The worker ([`src/worker/index.ts`](src/worker/index.ts)) is started separately with `npm run worker`. It runs `processReceipt` and `processSummary` ([`src/server/pipeline/`](src/server/pipeline/)) for each job. Each one updates its row (`pending` → `processing` → `done` or `failed`) and writes a row per attempt.
 
-The worker takes a database lock when it starts, so a second copy exits instead of doubling the provider calls. A job still running after `jobExpirySeconds` is treated as stuck and retried. If the queue gives up on a job entirely, the receipt is still marked failed, honestly.
+The worker takes a database lock when it starts, so a second copy exits instead of doubling the provider calls. A job still running after `jobExpirySeconds` is treated as stuck: a summary is retried, and a receipt (which gets one attempt) is marked failed, honestly, so the user can try again.
 
 **What I chose against, and why.**
 - *Doing the work inside the request:* for the reasons above.
@@ -678,7 +681,7 @@ Most of the structuring input is cached. That's the fixed system prompt, which D
 
 **What caps the total:**
 1. **The output token cap on every call** sets each call's most expensive possible answer: about $0.02 for OCR (8,192 tokens), $0.005 for structuring (4,000) and $0.007 for a summary (6,000). A runaway answer can't cost more than that.
-2. **The limited retries:** one corrected try and 3 job attempts, never retrying forever. A cut-off answer or a permanent error (unreadable, not a receipt, bad credentials) isn't retried at all.
+2. **The limited retries.** A receipt gets one job attempt: at most two OCR calls (main model, then backup) and two structuring calls, plus one corrected try for an answer that fails the schema check. Anything more is the user's choice, through **Try again**, which counts against the rate limit. A summary gets 3 job attempts. Nothing retries forever, and a cut-off answer or a permanent error (unreadable, not a receipt, bad credentials) isn't retried at all.
 3. **The per-user rate limits.** One user can start at most 180 receipts and 60 summaries an hour, about $0.40 an hour at the rates above, however they script it.
 4. **The worker's Gemini pacing (5 calls a minute) and the single worker.** That caps the whole system at 300 receipts an hour for *all* users together, about $0.55 an hour. This is the real global ceiling. Raising `geminiRequestsPerMinute` raises the throughput and the ceiling together.
 5. **The providers' own limits.** On Gemini's free tier the OCR costs nothing. DeepSeek is prepaid, so an empty balance stops calls (`402`) rather than running up debt. Tally records that as a failure on our side and doesn't retry it.
@@ -731,6 +734,8 @@ The move needed more thought than the others, because of an engineering question
 - **No automatic move.** When the upload finishes, the border turns solid, the status reads "3 receipts uploaded", and the button becomes an active, focused "Process 3 receipts".
 - **The jobs are still queued the moment the upload is saved.** So "Process" only takes the user to receipts that are already being read. The screen gives the user control, and the engineering still meets the requirement.
 
+That last decision didn't survive real testing: the Process button itself became a problem. See problem 13.
+
 ### 4. Removing a receipt from the list was abrupt
 
 **The symptom.** In a list of selected files, clicking ✕ on one made it vanish instantly. The rows below jumped up to fill the gap, and the whole upload frame snapped to a shorter height. The only sign that anything had happened was that the page suddenly got shorter, so it wasn't clear which receipt had gone.
@@ -780,6 +785,8 @@ I checked all four cases in Chrome by measuring the frame's height on each anima
 - **A clearer OCR prompt.** It now says `is_receipt` should be true "if this is (or appears to be) a receipt … even if it is too blurry to read", and false only for something clearly different, like a selfie or a blank page.
 
 The blurry photo now gets the retake advice.
+
+This fix turned out to cause the opposite mistake for clear photos that aren't receipts. See problem 15.
 
 ### 7. A receipt took three tries when the code should have done it in one
 
@@ -886,6 +893,61 @@ I checked the delayed state by putting a receipt into it in the database and vie
 
 **The fix.** The test now gives each test receipt its own copy of the file, and deletes the copies afterwards. The constraint stayed as it was. Then the full test passed under the stricter schema: a success, a bad answer, an outage, an abandoned job and a summary re-run.
 
+### 13. Pressing Process did nothing, then landed on a finished batch
+
+**The symptom.** In a full end-to-end test, the user pressed **Process 3 receipts** and nothing happened. No loading state, just an active button. Some time later the batch page appeared, already showing everything as *Done*. The processing screen, designed state by state, never showed at all. Opening a receipt from the batch list had the same silent pause on its first click.
+
+**The investigation.**
+- **The Process button only navigated** (`router.push`). The work had started at upload, as the requirement says, so by the time anyone pressed it, receipts were already being read in the background.
+- **Navigation waits for the server.** The batch page is built on the server, and Next.js keeps the old page on screen until the new one arrives. There was no loading screen and no pending state on the button, so the click gave no feedback at all.
+- **The wait was long because of my own dev server.** Two Next.js dev servers were running from the same folder, mine and the user's, both writing to the same `.next` build folder. The log was full of cache errors, and pages took 20 to 34 seconds to build instead of under one.
+- **Opening a receipt paused for a second reason.** I'd added a loading screen at the batch level, but moving from the batch list to a receipt happens *inside* the batch, where React keeps the old page rather than showing that loading screen.
+
+**The cause.** The screen asked the user to start something that had already started. The button's meaning was untrue, and every second of navigation delay exposed the gap.
+
+**The fix.** The requirement stayed (work starts at upload), so the screen changed to match it:
+- **The Process button is gone.** As soon as the upload is saved, a card for the batch appears under the upload area ([`batch-card.tsx`](src/app/upload/batch-card.tsx)). Each row is a skeleton of its result while the receipt is read, and fills in with merchant, date, category and amount when it finishes, or the reason it failed.
+- **The card becomes the preview.** When every receipt has finished, it shows the batch total (from `computeTotals`, so it can't disagree with the summary) and a **View** button. The upload area clears, so another batch can be added straight away.
+- **Every navigation responds instantly.** The batch, receipt and summary pages each have a `loading.tsx` skeleton. View shows "Opening…", and a receipt row's arrow turns into a spinner while it loads (`useLinkStatus`).
+- **One dev server,** with the corrupted build folder deleted.
+
+### 14. A photo that wasn't a receipt took six minutes and six calls to fail
+
+**The symptom.** The user uploaded a street photo on purpose, to check that Gemini would reject it. It sat on *Processing* for minutes, and then failed with "Something went wrong on our end". The worker's log showed three attempts. Recognising a photo that isn't a receipt should take one call.
+
+**The investigation.**
+- **The job record:** three attempts of about 92 seconds each, every one ending in `Gemini: This operation was aborted`. Each attempt was really two calls (main model, then backup), so it was six calls in 5 minutes 49 seconds, and not one of them returned an answer. The model never got the chance to decide "not a receipt".
+- **I called each model once by hand.** The main model refused at once with `503: high demand`. The backup answered correctly (`is_receipt: false`, 29 tokens), but after 117 seconds.
+- **I fixed the retry policy** (below), and then a test of **Try again** failed in a new way: the backup call died after 10 seconds with `ConnectTimeoutError`. Node couldn't open a new connection to Google, though `curl` connected in 0.1 seconds.
+- **So I measured the upload speed.** Sending 2.2 MB to Google's API address took 57 to 94 seconds: 23 to 39 KB a second. The photo was a 1.6 MB PNG, 2.2 MB once base64-encoded into the request.
+
+**The cause.** Two problems, one hiding the other.
+- **Most of every "slow Gemini call" was the upload.** Each call sent the full image again, and the 45-second timeout cut most of them off mid-upload. A cancelled upload kept draining through the slow connection, so the next call couldn't even connect. Gemini's overload was real, but it wasn't the main cause.
+- **The retry policy multiplied the damage.** The old plan was main model, then backup, then main model again within an attempt, and up to three job attempts. During an outage that's many calls and minutes of waiting, all ending in the same failure.
+
+**The fix.**
+- **Send a small copy of the image** ([`prepare-image.ts`](src/server/ai/prepare-image.ts)): at most 2,000 px on the long side, saved as JPEG, using `sharp`. The original in storage isn't touched, an already-small file is sent as it is, and PDFs go unchanged. The photo went from 1,627 KB to 151 KB, and the same check then took **one call and 8.7 seconds**: "This is a photo of a protest, not a receipt."
+- **At most two calls per attempt.** The main model gets 30 seconds. The backup gets one patient call of up to 90 seconds, because under overload Gemini answers slowly rather than not at all, and cancelling and re-sending joins the back of the queue again.
+- **One job attempt per receipt** (`retries.receiptAttempts: 1`). If both calls fail, the receipt fails "on our end" within about two minutes, and the user gets **Try again**. It starts a new run for that receipt (earlier attempts stay on record) and counts against the upload rate limit, so the user decides when to spend another call.
+- **I tested the call plan against a simulated Gemini,** with the network replaced so nothing left the machine: healthy (1 call), main overloaded (2), main hanging (2, answered at 30 s), and both hanging (2, failed at 120 s instead of 6 calls in nearly 6 minutes). Try again was tested through the real endpoint, including a double click, the rate limit, and a batch with a summary.
+
+One mistake of my own on the way: my first simulated runs weren't hooked in where the SDK makes its calls, so 8 requests reached Google. All were rejected at once because the test's time limits were under Google's 10-second minimum, so nothing was generated or charged. Replacing `fetch` itself, rather than patching the SDK, fixed the test.
+
+### 15. A clear photo of people was called "too blurry to read"
+
+**The symptom.** A sharp photo of people at an event failed with the headline "The image is too blurry to read" and the message "Couldn't read this receipt. This is an image of people at an event, not a receipt." The model had described the image correctly. The label, the headline and the opening words all said something untrue: the photo wasn't blurry, and it wasn't a receipt.
+
+**The investigation.** The model's answer was `is_receipt: false, readable: false`, plus that accurate sentence. My code checked `readable` first, because of the fix for problem 6, so the receipt was labelled `unreadable`. It then put "Couldn't read this receipt." in front of the model's sentence, and the receipt page turned the `unreadable` code into the headline "too blurry".
+
+**The cause.** Two overlapping yes/no fields. The prompt defined `readable` as "the merchant and total can be read", so anything that isn't a receipt is always unreadable too. With both flags false, the code had to guess which one was the real problem. Problem 6 guessed one way and broke blurry receipts. Problem 6's fix guessed the other way and broke clear non-receipts. On top of that, my own wording added assumptions: "this receipt", and "blurry" when the cause could just as well be dark or cut off.
+
+**The fix.**
+- **One verdict instead of two flags.** The OCR schema now has `verdict: "receipt" | "unreadable" | "not_a_receipt"`, and the prompt defines each one. "Unreadable" means it is, or may be, a receipt that can't be read. "Not a receipt" means it can be seen clearly and is something else. One field can't contradict itself, so the code no longer picks between answers.
+- **The user sees what the model saw, and nothing added.** The message is the model's own sentence. The prompt asks for it to describe only what can actually be seen, without guessing at causes.
+- **Wording that doesn't assume.** The receipt page's headline for `unreadable` is now "We couldn't read this receipt", with the reason underneath. Batch-level wording says "Nothing could be extracted" and "files", not "receipts", because a failed file might not be one.
+- **Checked live on three images:** the protest photo (`not_a_receipt`: "This is a photo of people protesting on a street, not a receipt."), the real receipt (`receipt`, read normally), and a heavily blurred copy of it (`unreadable`: "The image is too blurry to read the merchant and total amount.").
+- **The two receipts already saved with the wrong label were corrected** to `not_a_receipt`, with the model's original sentence. Their attempt history still shows what happened at the time.
+
 ## 7. What this slice does not handle
 
 ### What breaks at scale
@@ -893,7 +955,7 @@ I checked the delayed state by putting a receipt into it in the database and vie
 - **Throughput is capped by design at about 300 receipts an hour, for everyone together.** There's one worker, and it paces Gemini to the free tier's 5 calls a minute. That's right for one person testing, but with 20 people each uploading a full batch at 9am, the last receipt waits about 40 minutes. The queue never loses work, but nothing tells the user how long the wait will be. The fix is a paid Gemini tier plus raising `geminiRequestsPerMinute` and `concurrency.receipts`.
 - **The worker can't be scaled out.** The Gemini pacer keeps its timing in the worker's memory, which is why the startup lock allows only one worker. Running several workers would need the pacing moved somewhere they all share, such as a token bucket in Postgres. The queue itself would cope already.
 - **Polling grows with every open tab.** Each batch or summary screen asks the server every 2 seconds while work is running. That's fine for a handful of users. At 1,000 people watching batches it's 500 requests a second, each a database query. At that scale it should be server-sent events, or polling that backs off.
-- **Files are held in memory, more than once.** The upload route reads the whole request (up to 100 MB) into memory to validate it. The worker reads each file and base64-encodes it to send to Gemini inline, which makes it a third bigger. A few large uploads at once could use a lot of memory. At scale, the browser should upload straight to object storage, and Gemini should be given large files through its file API.
+- **Files are held in memory, more than once.** The upload route reads the whole request (up to 100 MB) into memory to validate it. The worker reads each file and base64-encodes it to send to Gemini inline, which makes it a third bigger (images are shrunk first, to at most 2,000 px, but PDFs go as they are). A few large uploads at once could use a lot of memory. At scale, the browser should upload straight to object storage, and Gemini should be given large files through its file API.
 - **Local disk only works on one machine.** The website and the worker have to share the same `storage/` folder. Running them on separate machines needs the object storage described in section 5, which is a change to one file.
 - **Some tables only grow.**
   - **`receipt_attempts` and `summary_attempts`** keep every row forever.
@@ -915,7 +977,9 @@ I checked the delayed state by putting a receipt into it in the database and vie
 - **Spending limits per account.** The caps in section 5 bound the worst case, but there's no live record of spend per user and no monthly budget.
 - **Deployment.** This runs only locally. Production needs HTTPS, the session cookie's `secure` flag (already switched on when `NODE_ENV` is `production`), secrets kept in a secret manager rather than `.env.local`, database backups, and the worker run as a managed process that restarts if it stops.
 - **Checking uploads for malware.** Files are checked to be real images or PDFs, by their bytes, but not scanned. They're shown back only to their owner, which limits the risk, but a production service should scan them.
-- **A backup for DeepSeek.** If Gemini's main model fails, a second Gemini model takes over. DeepSeek has no equivalent: a DeepSeek outage fails the structuring and summary steps once their retries run out.
+- **A backup for DeepSeek.** If Gemini's main model fails, a second Gemini model takes over. DeepSeek has no equivalent: a DeepSeek outage fails the structuring step (the user can try again) and the summary once its retries run out.
+- **A second OCR provider.** Both OCR models are Gemini. When Google is overloaded, both can be slow at once, as in section 6, problem 14. The receipt then fails "on our end" within about two minutes, and only **Try again** later helps. A vision model from another provider as the backup would be the real fix.
+- **Try again after a summary.** Once a batch has a summary, its failed receipts can't be re-run, because the new result would make that summary out of date. The user has to upload them in a new batch. Marking the summary as out of date and offering a re-run would remove that limit.
 
 ### Left out because it was outside the brief
 

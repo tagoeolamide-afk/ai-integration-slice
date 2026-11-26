@@ -34,7 +34,7 @@ async function main() {
     QUEUES.extractReceipt,
     { batchSize: 1, localConcurrency: config.concurrency.receipts, pollingIntervalSeconds: config.concurrency.queuePollSeconds },
     async ([job]) => {
-      await processReceipt(job.data.receiptId, job.retryCount + 1, MAX_ATTEMPTS);
+      await processReceipt(job.data.receiptId, job.retryCount + 1, MAX_ATTEMPTS.receipt);
     },
   );
 
@@ -46,7 +46,7 @@ async function main() {
     QUEUES.summariseBatch,
     { batchSize: 1, localConcurrency: config.concurrency.summaries, pollingIntervalSeconds: config.concurrency.queuePollSeconds },
     async ([job]) => {
-      await processSummary(job.data.batchId, job.retryCount + 1, MAX_ATTEMPTS);
+      await processSummary(job.data.batchId, job.retryCount + 1, MAX_ATTEMPTS.summary);
     },
   );
 
@@ -55,7 +55,7 @@ async function main() {
   });
 
   console.log(
-    `[worker] ready · OCR: ${config.models.ocr} (fallback ${config.models.ocrFallback}) · structuring: ${config.models.structure} · summary: ${config.models.summary} · ${MAX_ATTEMPTS} attempts max`,
+    `[worker] ready · OCR: ${config.models.ocr} (fallback ${config.models.ocrFallback}) · structuring: ${config.models.structure} · summary: ${config.models.summary} · attempts: receipts ${MAX_ATTEMPTS.receipt}, summaries ${MAX_ATTEMPTS.summary}`,
   );
 
   const shutdown = async (signal: string) => {

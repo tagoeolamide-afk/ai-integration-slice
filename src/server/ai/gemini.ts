@@ -3,6 +3,7 @@ import { config } from "@config";
 import { env } from "@/server/env";
 import { classifyProviderError, InvalidOutputError, outputCapError } from "./errors";
 import { recover } from "./recover";
+import { prepareForOcr } from "./prepare-image";
 import { ocrRequest } from "./prompts/ocr";
 import { describeIssues, OcrResultSchema, type OcrResult } from "./schemas";
 
@@ -33,30 +34,39 @@ async function paced(): Promise<void> {
 
 let client: GoogleGenAI | null = null;
 function gemini(): GoogleGenAI {
-  client ??= new GoogleGenAI({ apiKey: env().GEMINI_API_KEY, httpOptions: { timeout: config.timeouts.geminiCallMs } });
+  client ??= new GoogleGenAI({ apiKey: env().GEMINI_API_KEY }); // timeouts are set per call (ocrWith)
   return client;
 }
 
 
 /**
- * One OCR attempt, made resilient so it normally succeeds first time:
- *   primary model → fallback model → primary again.
- * Any transient error (503 overload, 429, timeout, network) moves to the next step; the
- * pacing gap between calls doubles as a short back-off. An answer that fails the schema check
- * also moves on, up to retries.invalidOutputRepairs times. Other permanent errors stop immediately.
+ * One OCR attempt, made resilient so it normally succeeds first time. At most two calls:
+ *   main model (short timeout) → backup model (long timeout).
+ * The main model gets ocrFirstCallMs; if it's overloaded (503, 429, network) or slow, the backup gets
+ * one patient call of ocrBackupCallMs. Under overload Gemini queues requests, so waiting on one call
+ * beats cancelling and re-sending (which joins the back of the queue). An answer that fails the
+ * schema check also moves to the backup, up to retries.invalidOutputRepairs times. Other permanent
+ * errors stop immediately. With no backup configured, the main model gets the second, patient call.
+ * The image is shrunk first (prepare-image.ts): on a slow connection, upload time dominates a call.
  */
 export async function ocrReceipt(file: Buffer, mimeType: string): Promise<{ result: OcrResult; model: string; repairs: number }> {
   const { ocr: primary, ocrFallback: fallback }: { ocr: string; ocrFallback: string } = config.models;
-  const plan = fallback && fallback !== primary ? [primary, fallback, primary] : [primary, primary];
+  const { ocrFirstCallMs, ocrBackupCallMs, ocrRetryPauseMs } = config.timeouts;
+  const plan = [
+    { model: primary, timeoutMs: ocrFirstCallMs },
+    { model: fallback && fallback !== primary ? fallback : primary, timeoutMs: ocrBackupCallMs },
+  ];
+  // Shrink once; both calls send the same small copy
+  const image = await prepareForOcr(file, mimeType);
+  if (image.note) console.log(`[ocr] ${image.note}`);
   let repairs = 0;
   const answer = await recover(
-    plan.map((model, i) => ({
+    plan.map(({ model, timeoutMs }, i) => ({
       label: model,
-      pauseMs: i === 0 ? 0 : config.timeouts.ocrRetryPauseMs,
-      run: async () => ({ result: await ocrWith(model, file, mimeType), model }),
+      pauseMs: i === 0 ? 0 : ocrRetryPauseMs,
+      run: async () => ({ result: await ocrWith(model, image.data, image.mimeType, timeoutMs), model }),
     })),
     {
-      budgetMs: config.timeouts.ocrBudgetMs,
       tag: "ocr",
       // A failed schema check moves on to the next model: correcting Gemini would mean re-sending the image anyway.
       invalidRetries: config.retries.invalidOutputRepairs,
@@ -66,7 +76,7 @@ export async function ocrReceipt(file: Buffer, mimeType: string): Promise<{ resu
   return { ...answer, repairs };
 }
 
-async function ocrWith(model: string, file: Buffer, mimeType: string): Promise<OcrResult> {
+async function ocrWith(model: string, file: Buffer, mimeType: string, timeoutMs: number): Promise<OcrResult> {
   const gen = config.generation.ocr;
   let raw: string | undefined;
   let finish: FinishReason | undefined;
@@ -81,6 +91,8 @@ async function ocrWith(model: string, file: Buffer, mimeType: string): Promise<O
         ...(gen.temperature !== null && { temperature: gen.temperature }),
         maxOutputTokens: gen.maxOutputTokens,
         thinkingConfig: { thinkingLevel: THINKING[gen.thinking] },
+        // why: per call, so the backup can wait longer than the main model (see ocrReceipt)
+        httpOptions: { timeout: timeoutMs },
       },
     });
     raw = res.text;

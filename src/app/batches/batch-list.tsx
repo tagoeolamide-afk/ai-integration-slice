@@ -36,7 +36,7 @@ function batchStatus(b: BatchListItem) {
       icon: <Spinner className="size-3" />,
     };
   if (b.counts.done === 0)
-    return { label: "Failed · nothing could be read", className: "bg-danger-soft text-danger", dot: "bg-danger" };
+    return { label: "Failed · nothing extracted", className: "bg-danger-soft text-danger", dot: "bg-danger" };
   if (b.counts.failed > 0)
     return {
       label: `Completed with ${b.counts.failed} failed`,

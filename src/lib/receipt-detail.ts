@@ -44,4 +44,6 @@ export type ReceiptDetail = {
   failure?: { code: FailureCode; message: string };
   /** Receipt ids in this batch, in upload order (for previous/next). */
   order: string[];
+  /** "Try again" is offered: it failed on our side and the batch has no summary yet (canTryAgain). */
+  canTryAgain: boolean;
 };

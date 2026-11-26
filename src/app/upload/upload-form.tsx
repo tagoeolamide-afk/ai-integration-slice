@@ -7,6 +7,10 @@ import { Spinner } from "@/components/ui/spinner";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { AnimatedHeight } from "@/components/ui/animated-height";
 import { UploadFrame } from "./upload-frame";
+import Link from "next/link";
+import { config } from "@config";
+import type { BatchView } from "@/lib/batch-types";
+import { BatchCard, placeholderView } from "./batch-card";
 import {
   AlertIcon,
   CheckCircleIcon,
@@ -35,6 +39,7 @@ type Phase = "idle" | "uploading" | "complete" | "failed";
 type Failure =
   | { kind: "network"; atPercent: number } // connection dropped mid-upload
   | { kind: "server"; message: string } // server rejected one or more files (rows marked)
+  | { kind: "limit"; message: string } // rate limit reached (429): nothing was stored
   | { kind: "error"; message: string }; // server couldn't save (5xx etc.)
 
 type UploadResponse =
@@ -45,13 +50,20 @@ let seq = 0;
 const nextId = () => `f${++seq}`;
 const PREVIEWABLE = new Set(["JPG", "PNG", "WebP"]);
 
-export function UploadForm() {
+const RECENT = config.ui.recentBatches.count;
+
+export function UploadForm({ recent }: { recent: BatchView[] }) {
   const router = useRouter();
 
   const [entries, setEntries] = useState<Entry[]>([]);
   const [phase, setPhase] = useState<Phase>("idle");
   const [progress, setProgress] = useState(0);
-  const [batchId, setBatchId] = useState<string | null>(null);
+  /** Recent batches, newest first: the server's list when the page loads, plus anything uploaded since.
+   *  Each shows a live card under the upload area; only the newest few are kept (ui.recentBatches). */
+  const [batches, setBatches] = useState<BatchView[]>(recent);
+  /** Accordion: one card open at a time. The newest starts open, and a new upload opens its own card. */
+  const [openId, setOpenId] = useState<string | null>(recent[0]?.id ?? null);
+  const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const xhrRef = useRef<XMLHttpRequest | null>(null);
   const [failure, setFailure] = useState<Failure | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -77,6 +89,7 @@ export function UploadForm() {
   useEffect(
     () => () => {
       if (timer.current) clearInterval(timer.current);
+      if (resetTimer.current) clearTimeout(resetTimer.current);
       xhrRef.current?.abort();
     },
     [],
@@ -190,9 +203,15 @@ export function UploadForm() {
       }
 
       if (xhr.status === 201 && body && "batchId" in body) {
-        setBatchId(body.batchId);
+        // The receipts are already queued and being read. Show the batch's card straight away,
+        // let the "uploaded" state register for a moment, then free the upload area for more.
+        const batch = { id: body.batchId, files: sending.map((e) => ({ name: e.name, kind: e.kind ?? "image" })) };
+        setBatches((prev) => [placeholderView(batch), ...prev].slice(0, RECENT));
+        setOpenId(batch.id);
         setProgress(1);
         setPhase("complete");
+        setAnnouncement(`${sending.length === 1 ? "Receipt" : `${sending.length} receipts`} uploaded. Processing has started.`);
+        resetTimer.current = setTimeout(clearAll, reduceMotion ? 300 : 900);
         return;
       }
 
@@ -203,6 +222,10 @@ export function UploadForm() {
         return;
       }
       const error = body && "error" in body ? body.error : null;
+      if (xhr.status === 429 && error) {
+        setFailure({ kind: "limit", message: error.message });
+        return;
+      }
       if (xhr.status === 422 && error?.rejected?.length) {
         const reasonFor = new Map(error.rejected.map((r) => [sending[r.index]?.id, r.reason]));
         setEntries((prev) =>
@@ -388,16 +411,51 @@ export function UploadForm() {
             rejectedCount={rejected.length}
             readyBytes={readyBytes}
             onUpload={startUpload}
-            onProcess={() => router.push(`/batches/${batchId ?? "demo"}`)}
             onClearAll={clearAll}
             onClearRejected={clearRejected}
-            retry={failure?.kind === "network" || failure?.kind === "error"}
+            retry={failure?.kind === "network" || failure?.kind === "error" || failure?.kind === "limit"}
           />
         </div>
       ) : (
         <p className="mt-4 text-center text-[13px] text-ink-3">
           Each receipt is read in the background. You can leave this page once the upload finishes.
         </p>
+      )}
+
+      {batches.length > 0 && (
+        <section aria-labelledby="recent-heading" className="mt-10">
+          <div className="mb-3 flex items-baseline justify-between gap-3">
+            <h2 id="recent-heading" className="text-[13px] font-semibold text-ink-2">
+              Recent uploads
+            </h2>
+            <Link
+              href="/batches"
+              className="rounded text-[13px] font-medium text-primary-60 hover:underline focus-visible:outline-2 focus-visible:outline-primary-60"
+            >
+              See all batches
+            </Link>
+          </div>
+          <div className="flex flex-col gap-4">
+            <AnimatePresence initial={false} mode="popLayout">
+              {batches.map((b) => (
+                <motion.div
+                  key={b.id}
+                  layout="position"
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0 }}
+                  transition={reduceMotion ? { duration: 0 } : { duration: 0.32, ease: EASE_OUT }}
+                >
+                  <BatchCard
+                    initial={b}
+                    open={openId === b.id}
+                    onToggle={() => setOpenId((id) => (id === b.id ? null : b.id))}
+                  />
+                </motion.div>
+              ))}
+            </AnimatePresence>
+          </div>
+        </section>
       )}
     </div>
   );
@@ -538,7 +596,6 @@ function Footer({
   rejectedCount,
   readyBytes,
   onUpload,
-  onProcess,
   onClearAll,
   onClearRejected,
   retry,
@@ -550,7 +607,6 @@ function Footer({
   rejectedCount: number;
   readyBytes: number;
   onUpload: () => void;
-  onProcess: () => void;
   onClearAll: () => void;
   onClearRejected: () => void;
 }) {
@@ -591,11 +647,7 @@ function Footer({
               />
             </div>
           </div>
-          {phase === "complete" ? (
-            <Button onClick={onProcess} autoFocus className="sm:min-w-[200px]">
-              Process {noun(readyCount)}
-            </Button>
-          ) : (
+          {phase === "uploading" && (
             <Button disabled className="sm:min-w-[200px]">
               Uploading…
             </Button>
@@ -648,6 +700,13 @@ function FailureBanner({ failure }: { failure: Failure }) {
             <p className="mt-0.5 text-danger/90">
               The connection dropped at {failure.atPercent}%. Nothing was saved and no receipts are being processed.
               Your files are still here, so you can try again.
+            </p>
+          </>
+        ) : failure.kind === "limit" ? (
+          <>
+            <p className="font-semibold">Upload limit reached for now.</p>
+            <p className="mt-0.5 text-danger/90">
+              {failure.message} Nothing was saved. Your files are still here, so you can upload them then.
             </p>
           </>
         ) : failure.kind === "server" ? (

@@ -136,6 +136,27 @@ h4 {
   animation: march 0.9s linear infinite;
 }
 
+/* Skeleton placeholder: the shape of content that hasn't arrived yet, with a slow light sweep */
+@keyframes shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0 0;
+  }
+}
+.skeleton {
+  border-radius: 6px;
+  background: linear-gradient(
+      90deg,
+      color-mix(in oklab, var(--ink) 6%, transparent) 30%,
+      color-mix(in oklab, var(--ink) 11%, transparent) 50%,
+      color-mix(in oklab, var(--ink) 6%, transparent) 70%
+    )
+    0 0 / 300% 100%;
+  animation: shimmer 1.6s ease-in-out infinite;
+}
+
 ::selection {
   background: var(--primary-20);
   color: var(--primary-100);
@@ -152,7 +173,8 @@ h4 {
   .animate-float-a,
   .animate-float-b,
   .animate-march,
-  .animate-pulse {
+  .animate-pulse,
+  .skeleton {
     animation: none !important;
   }
 }

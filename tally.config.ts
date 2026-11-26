@@ -43,14 +43,26 @@ export const config = {
     },
   },
 
+  /** How a receipt image is prepared before it's sent for OCR. The stored original is never changed. */
+  ocrImage: {
+    /** Longest side, in pixels, of the copy sent to Gemini. why: every OCR call uploads the whole image, and on a slow
+     *  connection (measured 23–39 KB/s on 2026-11-26) a 2 MB photo took 57–94s just to upload. 2000px still keeps
+     *  receipt text sharp; a 4000px phone photo becomes ~400 KB. */
+    maxEdgePx: 2000,
+    /** JPEG quality of the resized copy. why: 85 keeps small print crisp at about a tenth of a PNG's size. */
+    jpegQuality: 85,
+  },
+
   /** How long things may take. One attempt = OCR budget + structuring budget, and must fit inside the job expiry. */
   timeouts: {
-    /** A single Gemini call gives up after this long. why: a normal OCR call takes 2–15s; past 45s it's almost certainly stuck and the fallback should take over. */
-    geminiCallMs: 45_000,
+    /** The first OCR call (main model) gives up after this long. why: a normal OCR call takes 2–15s; past 30s the request is almost
+     *  certainly waiting in an overloaded queue, so the backup model takes over. */
+    ocrFirstCallMs: 30_000,
+    /** The backup OCR call gets this long. why: under overload Gemini answers slowly rather than not at all (a non-receipt took 117s
+     *  on 2026-11-26). Cancelling and re-sending joins the back of the queue again, so one patient call beats several impatient ones. */
+    ocrBackupCallMs: 90_000,
     /** A single DeepSeek call gives up after this long. why: structuring takes ~3–5s and summaries ~10–20s; 45s catches hangs without cutting off a slow but healthy call. */
     deepseekCallMs: 45_000,
-    /** Within one attempt, no new OCR call (primary → fallback → primary) starts after this long. why: room for all three calls with pacing, while one attempt stays well inside the job expiry. */
-    ocrBudgetMs: 90_000,
     /** Within one attempt, no new structuring call starts after this long. why: allows a full first call (45s) and still starting the second. */
     structureBudgetMs: 50_000,
     /** Within one attempt, no new summary call starts after this long. why: same as structuring: a full first call plus a second chance. */
@@ -59,7 +71,7 @@ export const config = {
     ocrRetryPauseMs: 2_000,
     /** Pause before DeepSeek's second call inside an attempt. why: "high demand" spikes are brief, and a few seconds is often enough. */
     deepseekRetryPauseMs: 3_000,
-    /** A job still running after this long is treated as stuck and retried. why: longer than the worst-case attempt (~292s, checked at startup), so a slow attempt is never mistaken for a stuck one. */
+    /** A job still running after this long is treated as stuck. why: longer than the worst-case attempt (~289s, checked at startup), so a slow attempt is never mistaken for a stuck one. */
     jobExpirySeconds: 300,
   },
 
@@ -80,9 +92,15 @@ export const config = {
      *  DeepSeek is shown its answer and the exact problems; Gemini OCR moves to the backup model.
      *  why: one bad answer is usually a one-off that a targeted correction fixes in seconds; a second bad answer means the input itself is the problem. */
     invalidOutputRepairs: 1,
-    /** Total attempts per receipt or summary (1 = no retries). why: one try is the goal; two more cover a real outage without making users wait indefinitely. */
-    attempts: 3,
-    /** Wait before the next attempt. why: Gemini's rate-limit errors ask for roughly 15–20s before retrying. */
+    /** Job attempts per receipt (1 = no automatic retry). why: one try is the benchmark. Within that try, OCR already gets the main model
+     *  and a patient backup call, and structuring gets two calls. If all of that fails, the provider is having a real outage, and repeating
+     *  the whole job only multiplies calls and makes the user wait minutes for the same result (tested 2026-11-26: 3 attempts = 6 calls,
+     *  ~6 min). The receipt fails honestly instead, and the user can press "Try again", which counts against the upload rate limit. */
+    receiptAttempts: 1,
+    /** Job attempts per summary (1 = no automatic retry). why: one try is the goal; two more cover a short outage. A summary is one call
+     *  per attempt (not a chain of models), and the summary screen shows its progress while it waits. */
+    summaryAttempts: 3,
+    /** Wait before the next attempt (summaries). why: rate-limit errors ask for roughly 15–20s before retrying. */
     delaySeconds: 15,
     /** Double the wait on each further attempt. why: if the provider is still down, wait longer rather than hammer it. */
     backoff: true,
@@ -116,6 +134,10 @@ export const config = {
     pollMs: 2_000,
     /** A retry stays invisible until work has run this long; then "There was an issue on our end…" shows. why: users only hear about a retry when it actually makes them wait. */
     delayNoticeMs: 2 * 60_000,
+    /** Batches shown as cards under the upload area: the newest `count` uploaded within `withinHours`.
+     *  why: what you've just uploaded is still there after a refresh, sign-out or another device, without the
+     *  upload screen turning into a second batches list (everything older is under Batches). */
+    recentBatches: { count: 3, withinHours: 24 },
   },
 
   /** How long a sign-in lasts. */

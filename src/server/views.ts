@@ -2,10 +2,11 @@
  * Read models for the screens. Every function is scoped to the signed-in user's own batches
  * and returns exactly the shape a screen renders (types in src/lib).
  */
+import { config } from "@config";
 import { query } from "@/server/db";
 import { ExtractionSchema, SummaryAnalysisSchema } from "@/server/ai/schemas";
 import { computeTotals } from "@/server/summary/totals";
-import type { BatchListItem, BatchView, FailureCode, Receipt, ReceiptStatus, SummaryStatus } from "@/lib/batch-types";
+import { canTryAgain, type BatchListItem, type BatchView, type FailureCode, type Receipt, type ReceiptStatus, type SummaryStatus } from "@/lib/batch-types";
 import type { ReceiptDetail } from "@/lib/receipt-detail";
 import { DELAY_NOTICE_MS, OUR_SIDE_RECEIPT, OUR_SIDE_SUMMARY } from "@/lib/status-copy";
 import type { SummaryView } from "@/lib/summary";
@@ -172,6 +173,7 @@ export async function getBatchView(userId: string, batchId: string): Promise<Bat
   const lastFinish = settled
     ? rows.reduce<Date | null>((m, r) => (r.finished_at && (!m || r.finished_at > m) ? r.finished_at : m), null)
     : null;
+  const totals = settled && receipts.some((r) => r.status === "done") ? await computeTotals(batch.id) : null;
 
   return {
     id: batch.id,
@@ -179,8 +181,22 @@ export async function getBatchView(userId: string, batchId: string): Promise<Bat
     finishedAt: lastFinish ? fmtTime(lastFinish).slice(0, 5) : null,
     receipts,
     summaryStatus: summary?.status ?? "none",
+    totals: totals && { totalKobo: totals.totalKobo, counted: totals.includedCount },
     serverNow: Date.now(),
   };
+}
+
+/** The upload screen's cards: the user's newest batches from the last few hours (config.ui.recentBatches), newest first. */
+export async function getRecentBatchViews(userId: string): Promise<BatchView[]> {
+  const { count, withinHours } = config.ui.recentBatches;
+  const rows = await query<{ id: string }>(
+    `SELECT id FROM batches
+     WHERE user_id = $1 AND created_at > now() - make_interval(hours => $2)
+     ORDER BY created_at DESC LIMIT $3`,
+    [userId, withinHours, count],
+  );
+  const views = await Promise.all(rows.map((r) => getBatchView(userId, r.id)));
+  return views.filter((v): v is BatchView => v !== null);
 }
 
 // ---------- one receipt (result screen) ----------
@@ -214,9 +230,14 @@ export async function getReceiptDetail(
     status: r.status,
     delayed: isDelayed(r.status, r.attempt, r.first_started_at),
     order,
+    canTryAgain: false,
   };
 
-  if (r.status === "failed") detail.failure = failureOf(r);
+  if (r.status === "failed") {
+    detail.failure = failureOf(r);
+    const [summary] = await query<{ status: SummaryStatus }>("SELECT status FROM summaries WHERE batch_id = $1", [batchId]);
+    detail.canTryAgain = canTryAgain(detail, summary?.status ?? "none");
+  }
 
   if (r.status === "done") {
     const parsed = ExtractionSchema.safeParse(r.extraction);

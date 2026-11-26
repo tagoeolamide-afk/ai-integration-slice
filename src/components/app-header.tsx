@@ -10,8 +10,8 @@ const NAV = [
   { href: "/batches", label: "Batches", match: (p: string) => p.startsWith("/batches") },
 ];
 
-/** Signed-in shell header. */
-export function AppHeader({ email }: { email: string }) {
+/** Signed-in shell header. Without `email` (loading screens) the account area is a placeholder. */
+export function AppHeader({ email }: { email?: string }) {
   const pathname = usePathname();
   return (
     <header className="sticky top-0 z-30 border-b border-line bg-paper/85 backdrop-blur">
@@ -38,6 +38,12 @@ export function AppHeader({ email }: { email: string }) {
             })}
           </nav>
         </div>
+        {email === undefined ? (
+          <div className="flex items-center gap-3" aria-hidden="true">
+            <span className="skeleton hidden h-3.5 w-40 md:block" />
+            <span className="skeleton size-8 !rounded-full" />
+          </div>
+        ) : (
         <div className="flex items-center gap-3">
           <span className="hidden text-sm text-ink-2 md:inline">{email}</span>
           <span
@@ -55,6 +61,7 @@ export function AppHeader({ email }: { email: string }) {
             </button>
           </form>
         </div>
+        )}
       </div>
     </header>
   );

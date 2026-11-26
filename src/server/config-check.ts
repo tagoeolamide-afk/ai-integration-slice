@@ -23,10 +23,11 @@ const schema = z
       structure: z.object({ temperature, maxOutputTokens: positiveInt, thinking: deepseekThinking }),
       summary: z.object({ temperature, maxOutputTokens: positiveInt, thinking: deepseekThinking }),
     }),
+    ocrImage: z.object({ maxEdgePx: z.number().int().min(800), jpegQuality: z.number().int().min(50).max(100) }),
     timeouts: z.object({
-      geminiCallMs: positiveInt,
+      ocrFirstCallMs: positiveInt,
+      ocrBackupCallMs: positiveInt,
       deepseekCallMs: positiveInt,
-      ocrBudgetMs: positiveInt,
       structureBudgetMs: positiveInt,
       summaryBudgetMs: positiveInt,
       ocrRetryPauseMs: z.number().int().nonnegative(),
@@ -40,7 +41,8 @@ const schema = z
     }),
     retries: z.object({
       invalidOutputRepairs: z.number().int().min(0).max(3),
-      attempts: positiveInt,
+      receiptAttempts: positiveInt,
+      summaryAttempts: positiveInt,
       delaySeconds: z.number().int().nonnegative(),
       backoff: z.boolean(),
       maxDelaySeconds: z.number().int().nonnegative(),
@@ -52,17 +54,21 @@ const schema = z
       dbPoolSize: positiveInt,
     }),
     uploads: z.object({ maxFileMB: z.number().positive().max(50), maxFiles: positiveInt.max(50) }),
-    ui: z.object({ pollMs: z.number().int().min(500), delayNoticeMs: z.number().int().nonnegative() }),
+    ui: z.object({
+      pollMs: z.number().int().min(500),
+      delayNoticeMs: z.number().int().nonnegative(),
+      recentBatches: z.object({ count: z.number().int().min(1).max(10), withinHours: positiveInt }),
+    }),
     session: z.object({ days: positiveInt }),
   })
   .superRefine((c, ctx) => {
     const t = c.timeouts;
-    // Worst case for one receipt attempt: the last OCR call starts just before its budget ends
-    // (after a pause and a pacing wait) and runs to its timeout; then the same for structuring,
-    // whose last call can be followed by its corrected tries (each up to a full call).
+    // Worst case for one receipt attempt: both OCR calls wait a pacing gap and run to their timeouts
+    // (with the pause between them); then structuring's last call starts just before its budget ends
+    // and can be followed by its corrected tries (each up to a full call).
     const pacingGapMs = 60_000 / c.rateLimits.geminiRequestsPerMinute;
     const worstMs =
-      t.ocrBudgetMs + t.ocrRetryPauseMs + pacingGapMs + t.geminiCallMs +
+      2 * pacingGapMs + t.ocrFirstCallMs + t.ocrRetryPauseMs + t.ocrBackupCallMs +
       t.structureBudgetMs + t.deepseekRetryPauseMs + t.deepseekCallMs * (1 + c.retries.invalidOutputRepairs);
     if (t.jobExpirySeconds * 1000 <= worstMs)
       ctx.addIssue({

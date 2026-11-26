@@ -2,13 +2,16 @@ import { Suspense } from "react";
 import type { Metadata } from "next";
 import { AppHeader } from "@/components/app-header";
 import { requireUser } from "@/server/auth/session";
+import { getRecentBatchViews } from "@/server/views";
 import { UploadForm } from "./upload-form";
 
 export const metadata: Metadata = { title: "Upload receipts · Tally" };
-
+export const dynamic = "force-dynamic";
 
 export default async function UploadPage() {
   const user = await requireUser();
+  // Recent batches come from the server, so they survive a refresh, sign-out or another device
+  const recent = await getRecentBatchViews(user.id);
   return (
     <>
       <AppHeader email={user.email} />
@@ -19,7 +22,7 @@ export default async function UploadPage() {
         </p>
         <div className="mt-8">
           <Suspense>
-            <UploadForm />
+            <UploadForm recent={recent} />
           </Suspense>
         </div>
       </main>

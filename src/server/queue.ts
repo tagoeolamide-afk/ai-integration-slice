@@ -18,21 +18,30 @@ export type ExtractReceiptJob = { receiptId: string };
 export type SummariseBatchJob = { batchId: string };
 
 /**
- * 3 attempts in total (1 + 2 retries), exponential backoff from 15s (≈15s, then ≈30s) —
- * long enough for Gemini free-tier rate limits (which ask for ~17s) to clear.
+ * Job-level retries, per queue (tally.config.ts → retries).
+ * Receipts: 1 attempt, no automatic retry. In-attempt recovery has already tried the backup model,
+ * so a failure means a real outage; the user gets "Try again" (POST /api/receipts/:id/retry).
+ * Summaries: 3 attempts, exponential backoff from 15s (≈15s, then ≈30s).
  * Only transient errors (timeouts, rate limits, 5xx) are thrown back to pg-boss to retry;
  * permanent outcomes (unreadable, not a receipt, invalid output) are recorded and completed.
  */
-export const RETRY = {
-  retryLimit: config.retries.attempts - 1,
+const retry = (attempts: number) => ({
+  retryLimit: attempts - 1,
   retryDelay: config.retries.delaySeconds,
   retryBackoff: config.retries.backoff,
   retryDelayMax: config.retries.maxDelaySeconds,
+});
+const RETRY: Record<string, ReturnType<typeof retry>> = {
+  [QUEUES.extractReceipt]: retry(config.retries.receiptAttempts),
+  [QUEUES.summariseBatch]: retry(config.retries.summaryAttempts),
 };
-export const MAX_ATTEMPTS = RETRY.retryLimit + 1;
+export const MAX_ATTEMPTS = {
+  receipt: config.retries.receiptAttempts,
+  summary: config.retries.summaryAttempts,
+};
 /**
- * A job active this long is considered stuck and is retried. Covers the worst case of one
- * resilient attempt: OCR (≤3 calls within a 90s budget, 45s timeout each) + structuring (≤2 calls).
+ * A job active this long is considered stuck. Covers the worst case of one resilient attempt:
+ * OCR (main call 30s + backup call 90s, with pacing) + structuring (≤2 calls plus a corrected try).
  */
 export const EXPIRE_SECONDS = config.timeouts.jobExpirySeconds;
 
@@ -54,7 +63,7 @@ export function boss(opts: { worker?: boolean } = {}): Promise<PgBoss> {
       b.on("error", (err) => console.error("[queue]", err));
       await b.start();
       for (const key of Object.keys(QUEUES) as (keyof typeof QUEUES)[]) {
-        const options = { ...RETRY, expireInSeconds: EXPIRE_SECONDS, deadLetter: DEAD_LETTER[key] };
+        const options = { ...RETRY[QUEUES[key]], expireInSeconds: EXPIRE_SECONDS, deadLetter: DEAD_LETTER[key] };
         await b.createQueue(DEAD_LETTER[key]);
         await b.createQueue(QUEUES[key], options);
         await b.updateQueue(QUEUES[key], options); // keeps an existing queue's settings in sync
@@ -73,7 +82,7 @@ export async function enqueueInTransaction<T extends object>(client: PoolClient,
   const b = await boss();
   await b.insert(
     queue,
-    jobs.map((data) => ({ data, ...RETRY, expireInSeconds: EXPIRE_SECONDS })),
+    jobs.map((data) => ({ data, ...RETRY[queue], expireInSeconds: EXPIRE_SECONDS })),
     { db: { executeSql: (text, values) => client.query(text, values as unknown[]) } },
   );
 }

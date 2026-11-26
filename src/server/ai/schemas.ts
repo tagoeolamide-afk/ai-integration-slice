@@ -10,9 +10,13 @@ import { z } from "zod";
 
 // ---------- Role A: OCR (Gemini) ----------
 export const OcrResultSchema = z.object({
-  is_receipt: z.boolean(),
-  readable: z.boolean(),
-  /** Short reason when not readable / not a receipt, in plain English. */
+  /**
+   * One verdict, not two overlapping flags: "receipt" (readable, carry on), "unreadable" (it is or may be a
+   * receipt, but the merchant or total can't be read), "not_a_receipt" (clearly something else).
+   * A single field can't contradict itself; the old is_receipt + readable pair could (section 6, problems 6 and 15).
+   */
+  verdict: z.enum(["receipt", "unreadable", "not_a_receipt"]),
+  /** When the verdict isn't "receipt": one plain sentence saying what the image shows or what's wrong with it. Shown to the user as written. */
   problem: z.string().nullable(),
   /** Full transcription, top to bottom, preserving line breaks. */
   text: z.string(),

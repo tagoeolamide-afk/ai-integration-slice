@@ -19,7 +19,7 @@ Two models, each chosen for its task:
 
 | Task | Provider · model | SDK |
 |---|---|---|
-| **Read the receipt** (image/PDF → text, plus "is this a receipt?" and "is it readable?") | Google Gemini · `gemini-3.5-flash-lite`, backup `gemini-3.5-flash` | [`@google/genai`](https://www.npmjs.com/package/@google/genai), Google's official Gen AI SDK |
+| **Read the receipt** (image/PDF → text, plus one verdict: receipt, unreadable or not a receipt) | Google Gemini · `gemini-3.5-flash-lite`, backup `gemini-3.5-flash` | [`@google/genai`](https://www.npmjs.com/package/@google/genai), Google's official Gen AI SDK |
 | **Structure the receipt** (text → fields) and **write the batch summary** | DeepSeek · `deepseek-flash`, with a separate system prompt for each role | [`openai`](https://www.npmjs.com/package/openai), OpenAI's official SDK, pointed at DeepSeek |
 
 ### Why DeepSeek runs through the OpenAI SDK
@@ -42,7 +42,7 @@ Each role has its own written system prompt in [`src/server/ai/prompts/`](src/se
 
 | Role | Prompt | Job | Key settings, and why |
 |---|---|---|---|
-| **OCR** (Gemini) | [`ocr.ts`](src/server/ai/prompts/ocr.ts) | Transcribe exactly what's printed. Judge "is it a receipt?" and "is it readable?", and explain any problem in one plain sentence | `temperature 0`: faithful copy · JSON schema with 4 fields: nothing to parse out of prose · `thinking low`: just enough to judge readability · `8192` tokens: a long receipt fits with room to spare |
+| **OCR** (Gemini) | [`ocr.ts`](src/server/ai/prompts/ocr.ts) | Transcribe exactly what's printed. Give one verdict (receipt, unreadable or not a receipt), and describe any problem in one plain sentence, saying only what it can see | `temperature 0`: faithful copy · JSON schema with 3 fields: nothing to parse out of prose · `thinking low`: just enough to judge readability · `8192` tokens: a long receipt fits with room to spare |
 | **Structuring** (DeepSeek) | [`structure.ts`](src/server/ai/prompts/structure.ts) | Turn the text into the receipt schema: kobo integers, ISO dates, a fixed category list, `null` when a value isn't printed, a confidence level per field | `temperature 0`: same text, same fields · JSON mode plus a worked example, as DeepSeek recommends · `thinking off`: a direct mapping task · receipt text fenced in `"""` so it can't act as instructions |
 | **Summary** (DeepSeek) | [`summary.ts`](src/server/ai/prompts/summary.ts) | Write a 2–4 sentence overview and up to 8 flags from numbers our code already calculated. Never recalculate | `thinking low`: helps spot duplicates and mismatches · temperature not sent, because DeepSeek ignores it in thinking mode · `6000` tokens: thinking counts toward the cap |
 
@@ -78,7 +78,7 @@ Browser ──upload──▶ Next.js API ──(one transaction)──▶ Postg
 - **Uploads never wait for AI.** The upload request validates the files (type is checked from the actual file contents, not just the name), stores them, and records the batch, its receipts and their jobs in a single transaction. Then it replies. The worker does the AI work.
 - **Structured output only.** Gemini is given a JSON schema, and DeepSeek runs in JSON mode. Every answer is validated with [zod](https://zod.dev) ([`src/server/ai/schemas.ts`](src/server/ai/schemas.ts)): amounts are whole kobo, dates are ISO, categories come from a fixed list, and every field carries a confidence level. An answer that doesn't fit gets one corrected try, and is then recorded as a failure. It's never patched or guessed at (see "Structured output" above).
 - **The AI never does the maths.** Totals, category splits and averages are calculated by our own code. The summary model only writes the overview and the flags, from those numbers.
-- **Built to succeed on the first try.** Within a single attempt, a busy provider is absorbed automatically: primary model → backup model → primary again, and DeepSeek gets a second call. Only if all of that fails does the job queue schedule another attempt (3 attempts at most, with back-off).
+- **Built to succeed on the first try.** Images are shrunk to at most 2,000 px before OCR ([`prepare-image.ts`](src/server/ai/prepare-image.ts)), because every call uploads the whole image and upload time dominates on a slow connection. Within a single attempt, a busy provider is absorbed automatically: the main OCR model gets 30 s, then the backup gets one patient call of up to 90 s, and DeepSeek gets a second call. A receipt gets one job attempt: if all of that fails, it fails "on our end" and the user can press **Try again** (`POST /api/batches/:id/retry`, counted against the upload rate limit). Summaries get 3 attempts, with back-off.
 - **Failures are recorded and truthful.** Every attempt is logged in `receipt_attempts`, with outcome, stage, duration and the model that answered. Users see plain language:
   - a blurry photo or a file that isn't a receipt gets the specific reason, because the user can fix it
   - a problem on our side gets "Something went wrong on our end… It isn't a problem with your file."
@@ -105,7 +105,7 @@ Every unit of work has a row in Postgres that always shows its true state. The q
 
 | Unit of work | Job record | One row per attempt |
 |---|---|---|
-| Reading one receipt | `receipts` | `receipt_attempts` |
+| Reading one receipt | `receipts` ("Try again" starts a new `run`) | `receipt_attempts`, numbered by run |
 | Summarising one batch | `summaries` (re-running "Summarise" starts a new `run`) | `summary_attempts`, numbered by run |
 
 | Column | Holds | Who it's for |
@@ -114,7 +114,7 @@ Every unit of work has a row in Postgres that always shows its true state. The q
 | `attempt`, `max_attempts` | Current attempt and the limit | Us only. Never shown |
 | `failure_code` | `unreadable`, `not_a_receipt`, `invalid_output` or `model_unavailable` | Us, and the UI (to pick the right copy) |
 | `failure_message` | The plain-language message the user sees | Users |
-| `error_detail` | The real technical error, e.g. `All 3 attempts failed. Last error: 503 …` | Us only. Never sent to the browser |
+| `error_detail` | The real technical error, e.g. `Gemini: This operation was aborted` | Us only. Never sent to the browser |
 
 - Each attempt row records its outcome, stage, note, real error, duration and the model that answered.
 - A job the queue gives up on without a result (say, the worker crashed) is still failed honestly, with an `error_detail` saying so.

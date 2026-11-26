@@ -1,13 +1,16 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useState, type ReactNode } from "react";
+import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { AlertIcon, CheckCircleIcon } from "@/components/ui/icons";
 import { Spinner } from "@/components/ui/spinner";
 import { formatNaira } from "@/lib/money";
 import { type Extraction, type Field, type ReceiptDetail } from "@/lib/receipt-detail";
 import { DELAY_NOTICE } from "@/lib/status-copy";
+import { tryAgain } from "@/lib/try-again";
 
 export function ReceiptView({ receipt: r }: { receipt: ReceiptDetail }) {
   const batchId = r.batchId;
@@ -185,10 +188,24 @@ function DoneView({ r, x }: { r: ReceiptDetail; x: Extraction }) {
 /* --------------------------------- Failed -------------------------------- */
 
 function FailedView({ r }: { r: ReceiptDetail }) {
+  const router = useRouter();
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState<string | null>(null);
   const ours = r.failure?.code === "model_unavailable" || r.failure?.code === "invalid_output";
+
+  // Re-run just this receipt, then follow its progress on the batch page
+  async function retry() {
+    setRetrying(true);
+    setRetryError(null);
+    const error = await tryAgain(r.batchId, [r.id]);
+    if (error) {
+      setRetryError(error);
+      setRetrying(false);
+    } else router.push(`/batches/${r.batchId}`);
+  }
   const headline =
     r.failure?.code === "unreadable"
-      ? "The image is too blurry to read"
+      ? "We couldn’t read this receipt"
       : r.failure?.code === "not_a_receipt"
         ? "This doesn’t look like a receipt"
         : "Something went wrong on our end";
@@ -216,19 +233,34 @@ function FailedView({ r }: { r: ReceiptDetail }) {
               <p className="mt-1 text-sm leading-6 text-ink-2">{r.failure?.message}</p>
             </div>
           </div>
-          <div className="mt-5 rounded-xl bg-surface-2 px-4 py-3.5 text-sm leading-6 text-ink-2">
-            <p className="font-medium text-ink">What you can do</p>
-            <p className="mt-0.5">
-              {ours
-                ? "Upload it again in a new batch in a few minutes."
-                : r.failure?.code === "unreadable"
-                  ? "Take a clearer photo in good light, with the whole receipt in frame, and upload it in a new batch."
-                  : "Check that you picked the right file, then upload the receipt in a new batch."}
-            </p>
-            <Link href="/upload" className="mt-2 inline-block font-medium text-primary-60 hover:underline">
-              Upload receipts
-            </Link>
-          </div>
+          {r.canTryAgain ? (
+            <div className="mt-5 rounded-xl bg-surface-2 px-4 py-3.5 text-sm leading-6 text-ink-2">
+              <p className="font-medium text-ink">What you can do</p>
+              <p className="mt-0.5">Try again now. It counts toward your upload limit.</p>
+              <Button size="sm" onClick={retry} loading={retrying} loadingText="Starting…" className="mt-3">
+                Try again
+              </Button>
+              {retryError && (
+                <p role="alert" className="mt-2 text-[13px] text-danger">
+                  {retryError}
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="mt-5 rounded-xl bg-surface-2 px-4 py-3.5 text-sm leading-6 text-ink-2">
+              <p className="font-medium text-ink">What you can do</p>
+              <p className="mt-0.5">
+                {ours
+                  ? "This batch already has a summary, so upload the receipt again in a new batch."
+                  : r.failure?.code === "unreadable"
+                    ? "Take a clearer photo in good light, with the whole receipt in frame, and upload it in a new batch."
+                    : "Check that you picked the right file, then upload the receipt in a new batch."}
+              </p>
+              <Link href="/upload" className="mt-2 inline-block font-medium text-primary-60 hover:underline">
+                Upload receipts
+              </Link>
+            </div>
+          )}
           <p className="mt-4 text-[13px] text-ink-3">This receipt is left out of the batch summary.</p>
         </section>
 
