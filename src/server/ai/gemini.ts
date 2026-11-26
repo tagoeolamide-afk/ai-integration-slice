@@ -41,12 +41,12 @@ function gemini(): GoogleGenAI {
 
 /**
  * One OCR attempt, made resilient so it normally succeeds first time. At most two calls:
- *   main model (short timeout) → backup model (long timeout).
- * The main model gets ocrFirstCallMs; if it's overloaded (503, 429, network) or slow, the backup gets
- * one patient call of ocrBackupCallMs. Under overload Gemini queues requests, so waiting on one call
- * beats cancelling and re-sending (which joins the back of the queue). An answer that fails the
+ *   main model → backup model, each with its own timeout.
+ * The main model gets ocrFirstCallMs; if it's overloaded (503, 429, network) or slow, the backup (an older
+ * Gemini generation with its own capacity) gets one call of ocrBackupCallMs. If that is slow too, the
+ * receipt fails "on our end" and the user can press Try again, rather than waiting minutes. An answer that fails the
  * schema check also moves to the backup, up to retries.invalidOutputRepairs times. Other permanent
- * errors stop immediately. With no backup configured, the main model gets the second, patient call.
+ * errors stop immediately. With no backup configured, the main model gets the second call.
  * The image is shrunk first (prepare-image.ts): on a slow connection, upload time dominates a call.
  */
 export async function ocrReceipt(file: Buffer, mimeType: string): Promise<{ result: OcrResult; model: string; repairs: number }> {

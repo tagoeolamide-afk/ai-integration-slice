@@ -114,7 +114,7 @@ The upload screen shows *N receipts uploaded*, and a card for the batch appears 
 
 **The worker** ([`src/worker/index.ts`](src/worker/index.ts)) takes jobs from the queue, at most two receipts at a time. For each one it runs `processReceipt` in [`src/server/pipeline/extract-receipt.ts`](src/server/pipeline/extract-receipt.ts):
 1. **Mark the receipt `processing`** and read the file from storage.
-2. **Read it with Gemini.** `ocrReceipt` in [`src/server/ai/gemini.ts`](src/server/ai/gemini.ts) first shrinks a copy of the image to at most 2,000 px, saved as JPEG ([`prepare-image.ts`](src/server/ai/prepare-image.ts)); the stored original is never changed. It sends that copy with the prompt from [`prompts/ocr.ts`](src/server/ai/prompts/ocr.ts), and gets back the transcription plus one verdict: `receipt`, `unreadable` or `not_a_receipt`, with the model's own one-sentence description when it isn't a readable receipt. The main model gets 30 seconds. If it's overloaded or slow, [`recover.ts`](src/server/ai/recover.ts) gives the backup model one call of up to 90 seconds, within the same attempt: at most two calls. If the file is unreadable or isn't a receipt, the receipt fails there with that specific reason, and it isn't retried.
+2. **Read it with Gemini.** `ocrReceipt` in [`src/server/ai/gemini.ts`](src/server/ai/gemini.ts) first shrinks a copy of the image to at most 2,000 px, saved as JPEG ([`prepare-image.ts`](src/server/ai/prepare-image.ts)); the stored original is never changed. It sends that copy with the prompt from [`prompts/ocr.ts`](src/server/ai/prompts/ocr.ts), and gets back the transcription plus one verdict: `receipt`, `unreadable` or `not_a_receipt`, with the model's own one-sentence description when it isn't a readable receipt. The main model gets 20 seconds. If it's overloaded or slow, [`recover.ts`](src/server/ai/recover.ts) gives the backup model, `gemini-3.1-flash-lite`, one call of up to 30 seconds, within the same attempt: at most two calls. If the file is unreadable or isn't a receipt, the receipt fails there with that specific reason, and it isn't retried.
 3. **Structure it with DeepSeek.** `structureReceipt` in [`src/server/ai/deepseek.ts`](src/server/ai/deepseek.ts) turns the text into fields, using the prompt in [`prompts/structure.ts`](src/server/ai/prompts/structure.ts).
 4. **Check the answer** against the zod schema in [`src/server/ai/schemas.ts`](src/server/ai/schemas.ts). An answer that fails gets one corrected try, with the exact problems sent back ([`prompts/repair.ts`](src/server/ai/prompts/repair.ts)).
 5. **Save the result.** The receipt becomes `done`, and the attempt is logged in `receipt_attempts`.
@@ -687,7 +687,7 @@ Most of the structuring input is cached. That's the fixed system prompt, which D
 5. **The providers' own limits.** On Gemini's free tier the OCR costs nothing. DeepSeek is prepaid, so an empty balance stops calls (`402`) rather than running up debt. Tally records that as a failure on our side and doesn't retry it.
 
 **What I chose against, and why.**
-- *Running OCR on the larger `gemini-3.5-flash`* as the main model: it's priced well above Flash-Lite, and the measured transcriptions were already accurate. The larger model is used only as the backup when Flash-Lite is busy. Google's pricing page didn't list a price for it when I checked, so it isn't in the table. It's used rarely, but that's a gap worth knowing.
+- *Running OCR on the larger `gemini-3.5-flash`* as the main model: it's priced well above Flash-Lite, and the measured transcriptions were already accurate. It was the backup until problem 16 (section 6), when it was replaced by the older `gemini-3.1-flash-lite`.
 - *One model for every role:* DeepSeek can't read images, and running the whole pipeline on Gemini would put every call on the free tier's 5-a-minute limit.
 - *Tracking spend live per user* in the database: right for production. Here, the caps above already bound the worst case, and the measured per-run cost shows what normal looks like.
 
@@ -927,7 +927,7 @@ I checked the delayed state by putting a receipt into it in the database and vie
 
 **The fix.**
 - **Send a small copy of the image** ([`prepare-image.ts`](src/server/ai/prepare-image.ts)): at most 2,000 px on the long side, saved as JPEG, using `sharp`. The original in storage isn't touched, an already-small file is sent as it is, and PDFs go unchanged. The photo went from 1,627 KB to 151 KB, and the same check then took **one call and 8.7 seconds**: "This is a photo of a protest, not a receipt."
-- **At most two calls per attempt.** The main model gets 30 seconds. The backup gets one patient call of up to 90 seconds, because under overload Gemini answers slowly rather than not at all, and cancelling and re-sending joins the back of the queue again.
+- **At most two calls per attempt.** (The timings below were later shortened to 20 s and 30 s, with a different backup model; see problem 16.) The main model gets 30 seconds. The backup gets one patient call of up to 90 seconds, because under overload Gemini answers slowly rather than not at all, and cancelling and re-sending joins the back of the queue again.
 - **One job attempt per receipt** (`retries.receiptAttempts: 1`). If both calls fail, the receipt fails "on our end" within about two minutes, and the user gets **Try again**. It starts a new run for that receipt (earlier attempts stay on record) and counts against the upload rate limit, so the user decides when to spend another call.
 - **I tested the call plan against a simulated Gemini,** with the network replaced so nothing left the machine: healthy (1 call), main overloaded (2), main hanging (2, answered at 30 s), and both hanging (2, failed at 120 s instead of 6 calls in nearly 6 minutes). Try again was tested through the real endpoint, including a double click, the rate limit, and a batch with a summary.
 
@@ -947,6 +947,20 @@ One mistake of my own on the way: my first simulated runs weren't hooked in wher
 - **Wording that doesn't assume.** The receipt page's headline for `unreadable` is now "We couldn't read this receipt", with the reason underneath. Batch-level wording says "Nothing could be extracted" and "files", not "receipts", because a failed file might not be one.
 - **Checked live on three images:** the protest photo (`not_a_receipt`: "This is a photo of people protesting on a street, not a receipt."), the real receipt (`receipt`, read normally), and a heavily blurred copy of it (`unreadable`: "The image is too blurry to read the merchant and total amount.").
 - **The two receipts already saved with the wrong label were corrected** to `not_a_receipt`, with the model's original sentence. Their attempt history still shows what happened at the time.
+
+### 16. Processing became very slow, and the backup made failures slower
+
+**The symptom.** The same 31 KB receipt was uploaded twice, two minutes apart. The first time it was read in 12 seconds. The second time it spun for 104 seconds and then failed "on our end".
+
+**The investigation.** The job record showed the time was all in the OCR step: the job started within a second, the main model failed after about 13 seconds, and the backup then waited its full 90 seconds without an answer. The file was tiny, so upload speed (problem 14) wasn't the cause. I then sent each model a one-word request. The main model took 7 seconds to say "ok" (normally under one). The backup, `gemini-3.5-flash`, gave up after 39 seconds with `504 DEADLINE_EXCEEDED`.
+
+**The cause.** Gemini was overloaded, and this key is on the free tier, which slows down first. The design flaw was the backup: it was the same generation, on the same account and tier, so it was overloaded at the same moment as the main model. Instead of rescuing the receipt, its 90-second wait only made the failure take longer.
+
+**The fix.**
+- **An older backup model with its own capacity.** I tested the candidates with the real OCR prompt on a stored receipt and a photo of people. `gemini-2.5-flash` and `gemini-2.5-flash-lite` are closed to new keys (404, "no longer available to new users"). `gemini-3.1-flash-lite` read the receipt (2.5 s) and called the photo "not a receipt", so it's the new backup.
+- **Fail sooner when both are struggling.** The main model now gets 20 seconds (a healthy call took 2 to 7 seconds) and the backup 30 seconds, down from 30 and 90. The worst case before an honest failure with **Try again** is about 50 seconds of OCR instead of about two minutes.
+- **Less thinking.** OCR thinking went from "low" to "minimal". Copying text needs little reasoning. With it, the main model still gave the right verdict for the receipt (2.2 s) and the photo (7.0 s).
+- **What this doesn't fix.** If Google is overloaded, a free-tier key is still slow. Production needs Gemini's paid tier (section 7), or a second OCR provider.
 
 ## 7. What this slice does not handle
 
@@ -977,7 +991,7 @@ One mistake of my own on the way: my first simulated runs weren't hooked in wher
 - **Spending limits per account.** The caps in section 5 bound the worst case, but there's no live record of spend per user and no monthly budget.
 - **Deployment.** This runs only locally. Production needs HTTPS, the session cookie's `secure` flag (already switched on when `NODE_ENV` is `production`), secrets kept in a secret manager rather than `.env.local`, database backups, and the worker run as a managed process that restarts if it stops.
 - **Checking uploads for malware.** Files are checked to be real images or PDFs, by their bytes, but not scanned. They're shown back only to their owner, which limits the risk, but a production service should scan them.
-- **A backup for DeepSeek.** If Gemini's main model fails, a second Gemini model takes over. DeepSeek has no equivalent: a DeepSeek outage fails the structuring step (the user can try again) and the summary once its retries run out.
+- **A backup for DeepSeek.** If Gemini's main model fails, an older Gemini model takes over. DeepSeek has no equivalent: a DeepSeek outage fails the structuring step (the user can try again) and the summary once its retries run out.
 - **A second OCR provider.** Both OCR models are Gemini. When Google is overloaded, both can be slow at once, as in section 6, problem 14. The receipt then fails "on our end" within about two minutes, and only **Try again** later helps. A vision model from another provider as the backup would be the real fix.
 - **Try again after a summary.** Once a batch has a summary, its failed receipts can't be re-run, because the new result would make that summary out of date. The user has to upload them in a new batch. Marking the summary as out of date and offering a re-run would remove that limit.
 
@@ -999,7 +1013,8 @@ These were wanted, or would have been done next. I didn't get to them:
 - **The automated tests and the accuracy set** described above. Of everything here, these are what I'd do first.
 - **A backup DeepSeek model setting** (`structureFallback`). It was considered while checking the timeout requirement and left for later.
 - **Showing HEIC images.** HEIC photos are read correctly, but most browsers can't display them, so the receipt page shows "This browser can't display HEIC images" instead of a preview. Converting a preview copy at upload would fix it.
-- **A price for the backup OCR model.** The cost model in section 5 has no figure for `gemini-3.5-flash`, because it wasn't on Google's pricing page when I checked.
+- **A price for the backup OCR model.** The cost model in section 5 has no figure for `gemini-3.1-flash-lite`. It's only used when the main model is busy.
+- **Gemini's paid tier.** This runs on Gemini's free tier, which is slowed down first when Google is busy (problem 16) and is limited to about 5 calls a minute. Production needs the paid tier; with it, `rateLimits.geminiRequestsPerMinute` can be raised so a batch isn't spaced out.
 
 ## 8. If I built this again
 

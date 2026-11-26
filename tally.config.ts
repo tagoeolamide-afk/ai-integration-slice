@@ -14,8 +14,10 @@ export const config = {
   models: {
     /** Gemini: reads the receipt image/PDF into text. why: the fastest, cheapest Gemini that reads images and PDFs; works on the free tier. */
     ocr: "gemini-3.5-flash-lite",
-    /** Gemini: tried within the same attempt when `ocr` is busy or slow. why: same generation but a separate capacity pool, so both are rarely busy at once. */
-    ocrFallback: "gemini-3.5-flash",
+    /** Gemini: tried within the same attempt when `ocr` is busy or slow. why: an older generation with its own capacity. The previous
+     *  backup (gemini-3.5-flash) was overloaded at the same moment as the main model (2026-11-26: a one-word request hit a 504 after 39s),
+     *  so it only made failures slower. The 2.5 models are closed to new keys; 3.1-flash-lite read our test receipt and non-receipt correctly. */
+    ocrFallback: "gemini-3.1-flash-lite",
     /** DeepSeek: turns the OCR text into the receipt schema. why: a text-only mapping task, so a cheap, fast model with a reliable JSON mode is enough. */
     structure: "deepseek-flash",
     /** DeepSeek: writes the batch overview and flags. why: our code does the maths, so the model only writes words; kept separate so it can change alone. */
@@ -28,7 +30,7 @@ export const config = {
     ocr: {
       temperature: 0, // why: transcription must be faithful, so no creative variation
       maxOutputTokens: 8192, // why: a long receipt is ~2–3k tokens of text plus a little thinking; headroom without allowing a runaway answer
-      thinking: "low", // why: copying text needs little reasoning, but "low" helps judge "is it readable / is it a receipt"
+      thinking: "minimal", // why: copying text needs little reasoning, and less thinking answers sooner. Tested 2026-11-26: still gave the right verdict for a receipt (2.2s) and a photo of people (7.0s)
     },
     /** DeepSeek thinking: "off", or a reasoning effort "low" | "medium" | "high". */
     structure: {
@@ -55,12 +57,12 @@ export const config = {
 
   /** How long things may take. One attempt = OCR budget + structuring budget, and must fit inside the job expiry. */
   timeouts: {
-    /** The first OCR call (main model) gives up after this long. why: a normal OCR call takes 2–15s; past 30s the request is almost
-     *  certainly waiting in an overloaded queue, so the backup model takes over. */
-    ocrFirstCallMs: 30_000,
-    /** The backup OCR call gets this long. why: under overload Gemini answers slowly rather than not at all (a non-receipt took 117s
-     *  on 2026-11-26). Cancelling and re-sending joins the back of the queue again, so one patient call beats several impatient ones. */
-    ocrBackupCallMs: 90_000,
+    /** The first OCR call (main model) gives up after this long. why: a healthy OCR call takes 2–7s (measured 2026-11-26); past 20s the
+     *  request is almost certainly stuck in an overloaded queue, so the backup model takes over. */
+    ocrFirstCallMs: 20_000,
+    /** The backup OCR call gets this long. why: if the backup is also this slow, Gemini is having a real problem. Waiting longer (it was
+     *  90s) kept the user watching a spinner for nearly 2 minutes before the same failure; failing at about 50s and offering "Try again" is more honest. */
+    ocrBackupCallMs: 30_000,
     /** A single DeepSeek call gives up after this long. why: structuring takes ~3–5s and summaries ~10–20s; 45s catches hangs without cutting off a slow but healthy call. */
     deepseekCallMs: 45_000,
     /** Within one attempt, no new structuring call starts after this long. why: allows a full first call (45s) and still starting the second. */
@@ -71,7 +73,7 @@ export const config = {
     ocrRetryPauseMs: 2_000,
     /** Pause before DeepSeek's second call inside an attempt. why: "high demand" spikes are brief, and a few seconds is often enough. */
     deepseekRetryPauseMs: 3_000,
-    /** A job still running after this long is treated as stuck. why: longer than the worst-case attempt (~289s, checked at startup), so a slow attempt is never mistaken for a stuck one. */
+    /** A job still running after this long is treated as stuck. why: comfortably longer than the worst-case attempt (checked at startup), so a slow attempt is never mistaken for a stuck one. */
     jobExpirySeconds: 300,
   },
 
