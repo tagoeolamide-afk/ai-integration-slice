@@ -1,0 +1,151 @@
+datasource db {
+  provider = "postgresql"
+}
+
+model batches {
+  id         String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id    String     @db.Uuid
+  created_at DateTime   @default(now()) @db.Timestamptz(6)
+  users      users      @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  receipts   receipts[]
+  summaries  summaries?
+
+  @@index([user_id, created_at(sort: Desc)], map: "batches_user_idx")
+}
+
+model receipt_attempts {
+  id              BigInt   @id @default(autoincrement())
+  receipt_id      String   @db.Uuid
+  n               Int
+  outcome         String
+  stage           String?
+  note            String
+  duration_ms     Int?
+  created_at      DateTime @default(now()) @db.Timestamptz(6)
+  ocr_model       String?
+  structure_model String?
+  error_detail    String?
+  receipts        receipts @relation(fields: [receipt_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([receipt_id, n], map: "receipt_attempts_receipt_idx")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+model receipts {
+  id               String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  batch_id         String             @db.Uuid
+  position         Int
+  file_name        String
+  mime_type        String
+  size_bytes       Int
+  storage_key      String             @unique(map: "receipts_storage_key_unique")
+  status           receipt_status     @default(pending)
+  attempt          Int                @default(0)
+  max_attempts     Int                @default(3)
+  retry_reason     String?
+  started_at       DateTime?          @db.Timestamptz(6)
+  finished_at      DateTime?          @db.Timestamptz(6)
+  ocr_text         String?
+  extraction       Json?
+  failure_code     String?
+  failure_message  String?
+  created_at       DateTime           @default(now()) @db.Timestamptz(6)
+  updated_at       DateTime           @default(now()) @db.Timestamptz(6)
+  first_started_at DateTime?          @db.Timestamptz(6)
+  error_detail     String?
+  receipt_attempts receipt_attempts[]
+  batches          batches            @relation(fields: [batch_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([batch_id, position])
+}
+
+model schema_migrations {
+  name       String   @id
+  applied_at DateTime @default(now()) @db.Timestamptz(6)
+}
+
+model sessions {
+  token_hash String   @id
+  user_id    String   @db.Uuid
+  expires_at DateTime @db.Timestamptz(6)
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+  users      users    @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([user_id], map: "sessions_user_idx")
+}
+
+model summaries {
+  batch_id         String             @id @db.Uuid
+  status           summary_status     @default(pending)
+  attempt          Int                @default(0)
+  analysis         Json?
+  failure_code     String?
+  failure_message  String?
+  started_at       DateTime?          @db.Timestamptz(6)
+  finished_at      DateTime?          @db.Timestamptz(6)
+  created_at       DateTime           @default(now()) @db.Timestamptz(6)
+  updated_at       DateTime           @default(now()) @db.Timestamptz(6)
+  first_started_at DateTime?          @db.Timestamptz(6)
+  model            String?
+  error_detail     String?
+  max_attempts     Int                @default(3)
+  run              Int                @default(1)
+  batches          batches            @relation(fields: [batch_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  summary_attempts summary_attempts[]
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+model users {
+  id              String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email           String            @unique
+  password_hash   String
+  created_at      DateTime          @default(now()) @db.Timestamptz(6)
+  batches         batches[]
+  rate_limit_hits rate_limit_hits[]
+  sessions        sessions[]
+}
+
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model summary_attempts {
+  id           BigInt    @id @default(autoincrement())
+  batch_id     String    @db.Uuid
+  run          Int
+  n            Int
+  outcome      String
+  stage        String?
+  note         String
+  error_detail String?
+  duration_ms  Int?
+  model        String?
+  created_at   DateTime  @default(now()) @db.Timestamptz(6)
+  summaries    summaries @relation(fields: [batch_id], references: [batch_id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([batch_id, run, n], map: "summary_attempts_batch_idx")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
+model rate_limit_hits {
+  id         BigInt   @id @default(autoincrement())
+  user_id    String   @db.Uuid
+  action     String
+  cost       Int
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+  users      users    @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([user_id, action, created_at], map: "rate_limit_hits_lookup_idx")
+}
+
+enum receipt_status {
+  pending
+  processing
+  done
+  failed
+}
+
+enum summary_status {
+  pending
+  processing
+  done
+  failed
+}
